@@ -1,5 +1,5 @@
 # SM64CoopDX Mod Manager & Launcher
-<img width="1590" height="994" alt="image" src="https://github.com/user-attachments/assets/6f309db8-1b0d-44c2-99cf-4c0161e9c532" />
+<img width="1586" height="994" alt="image" src="https://github.com/user-attachments/assets/0b054636-a98c-4500-937f-76ad6c4e175f" />
 
 A native Windows desktop mod manager and launcher for **Super Mario 64 Coop Deluxe (SM64CoopDX)**, built in Rust with `eframe`/`egui`.
 
