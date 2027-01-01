@@ -2,15 +2,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
+use image::{ExtendedColorType, ImageEncoder};
 use pelite::resources::version_info::Language;
 use pelite::{FileMap, PeFile};
 use regex::bytes::Regex;
+use sha2::{Digest, Sha256};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
 use crate::models::{
@@ -18,10 +22,62 @@ use crate::models::{
     InstallSource, InstallTargetKind, InstallTargetPref, InstalledMod, IntegrityCheckItem,
     IntegrityCheckStatus, LaunchOptions,
 };
-use crate::storage::{dir_size_bytes, write_bytes_atomic};
+use crate::storage::{
+    cache_dir, dir_size_bytes, load_profile_image_rgba, write_bytes_atomic,
+    write_bytes_atomic_opts,
+};
 
 const MAX_LUA_HEADER_BYTES: u64 = 64 * 1024;
 const MAX_LUA_HEADER_LINES: usize = 128;
+
+type FileStamp = (u64, Option<SystemTime>);
+type ExeVersionCache = HashMap<PathBuf, (FileStamp, Option<String>)>;
+type ExeIconCache = HashMap<PathBuf, (FileStamp, Option<(u32, u32, Vec<u8>)>)>;
+type ConfigCache = HashMap<PathBuf, (FileStamp, ConfigInfo)>;
+type ModSizeCache = HashMap<String, (Option<SystemTime>, u64)>;
+
+static GAME_PROC_SYS: OnceLock<Mutex<System>> = OnceLock::new();
+static EXE_VERSION_CACHE: OnceLock<Mutex<ExeVersionCache>> = OnceLock::new();
+static EXE_ICON_CACHE: OnceLock<Mutex<ExeIconCache>> = OnceLock::new();
+static CONFIG_INFO_CACHE: OnceLock<Mutex<ConfigCache>> = OnceLock::new();
+static MOD_SIZE_CACHE: OnceLock<Mutex<ModSizeCache>> = OnceLock::new();
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+fn exe_icon_cache_path(exe_path: &Path, stamp: FileStamp) -> PathBuf {
+    let mut hasher = Sha256::new();
+    hasher.update(exe_path.to_string_lossy().to_ascii_lowercase().as_bytes());
+    hasher.update(b"|");
+    hasher.update(stamp.0.to_le_bytes());
+    hasher.update(b"|");
+    if let Some(secs) = stamp
+        .1
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+    {
+        hasher.update(secs.as_secs().to_le_bytes());
+        hasher.update(secs.subsec_nanos().to_le_bytes());
+    }
+    let hex_digest = hex::encode(&hasher.finalize()[..8]);
+    cache_dir().join(format!("game_exe_icon_{hex_digest}.png"))
+}
+
+/// Clears cached mod directory sizes so the next `scan_local_mods` re-walks directories.
+pub fn invalidate_mod_size_cache() {
+    if let Some(lock) = MOD_SIZE_CACHE.get() {
+        lock.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+fn invalidate_config_cache(config_path: &Path) {
+    if let Some(lock) = CONFIG_INFO_CACHE.get() {
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(config_path);
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LuaModHeaders {
@@ -133,7 +189,8 @@ pub fn inspect_game(settings: &AppSettings) -> GameStatus {
 
 /// Returns the PID of a running `sm64coopdx.exe` process if detected.
 pub fn is_game_running() -> Option<u32> {
-    let mut sys = System::new();
+    let lock = GAME_PROC_SYS.get_or_init(|| Mutex::new(System::new()));
+    let mut sys = lock.lock().unwrap_or_else(|e| e.into_inner());
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
@@ -153,13 +210,62 @@ pub fn is_game_running() -> Option<u32> {
 
 /// Extracts the highest-resolution embedded icon (`RT_GROUP_ICON` / `RT_ICON`) from a Windows PE
 /// executable (e.g. `sm64coopdx.exe`) as `(width, height, rgba8)` bytes.
-/// Returns `None` if the executable has no valid icon resources or decoding fails.
+/// Results are cached in memory and as a PNG under `cache_dir()` keyed by `(path, len, mtime)`.
 pub fn extract_exe_icon_rgba(exe_path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let stamp = file_stamp(exe_path)?;
+    let mem_cache = EXE_ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((cached_stamp, cached_icon)) = mem_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(exe_path)
+    {
+        if *cached_stamp == stamp {
+            return cached_icon.clone();
+        }
+    }
+
+    let disk_path = exe_icon_cache_path(exe_path, stamp);
+    if disk_path.is_file() {
+        if let Ok(decoded) = load_profile_image_rgba(&disk_path) {
+            let mut cache = mem_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= 4 {
+                cache.clear();
+            }
+            cache.insert(exe_path.to_path_buf(), (stamp, Some(decoded.clone())));
+            return Some(decoded);
+        }
+    }
+
+    let extracted = extract_exe_icon_from_pe(exe_path);
+    if let Some((w, h, ref rgba)) = extracted {
+        let mut png_bytes = Vec::new();
+        let encoder = PngEncoder::new_with_quality(
+            &mut png_bytes,
+            CompressionType::Fast,
+            PngFilterType::Sub,
+        );
+        if encoder
+            .write_image(rgba, w, h, ExtendedColorType::Rgba8)
+            .is_ok()
+        {
+            let _ = write_bytes_atomic_opts(&disk_path, &png_bytes, false);
+        }
+    }
+
+    let mut cache = mem_cache.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 4 {
+        cache.clear();
+    }
+    cache.insert(exe_path.to_path_buf(), (stamp, extracted.clone()));
+    extracted
+}
+
+fn extract_exe_icon_from_pe(exe_path: &Path) -> Option<(u32, u32, Vec<u8>)> {
     let map = FileMap::open(exe_path).ok()?;
     let pe = PeFile::from_bytes(map.as_ref()).ok()?;
     let resources = pe.resources().ok()?;
 
-    struct IconCandidate {
+    struct IconCandidate<'a> {
         area: u64,
         bit_count: u16,
         width: u8,
@@ -167,11 +273,11 @@ pub fn extract_exe_icon_rgba(exe_path: &Path) -> Option<(u32, u32, Vec<u8>)> {
         color_count: u8,
         reserved: u8,
         planes: u16,
-        raw: Vec<u8>,
+        raw: &'a [u8],
     }
 
-    // Collect the best-scoring icon frame across all icon groups (0 dimension means 256px per ICO spec).
-    let mut best: Option<IconCandidate> = None;
+    // Borrow raw icon bytes directly from the mmap and decode only the winning candidate once.
+    let mut best: Option<IconCandidate<'_>> = None;
     for group in resources.icons().filter_map(|r| r.ok()).map(|(_, g)| g) {
         for entry in group.entries() {
             let Ok(raw) = group.image(entry.nId) else {
@@ -180,8 +286,16 @@ pub fn extract_exe_icon_rgba(exe_path: &Path) -> Option<(u32, u32, Vec<u8>)> {
             if raw.is_empty() || raw.len() > 16 * 1024 * 1024 {
                 continue;
             }
-            let w = if entry.bWidth == 0 { 256u64 } else { u64::from(entry.bWidth) };
-            let h = if entry.bHeight == 0 { 256u64 } else { u64::from(entry.bHeight) };
+            let w = if entry.bWidth == 0 {
+                256u64
+            } else {
+                u64::from(entry.bWidth)
+            };
+            let h = if entry.bHeight == 0 {
+                256u64
+            } else {
+                u64::from(entry.bHeight)
+            };
             let area = w * h;
             let replace = match best.as_ref() {
                 None => true,
@@ -196,7 +310,7 @@ pub fn extract_exe_icon_rgba(exe_path: &Path) -> Option<(u32, u32, Vec<u8>)> {
                     color_count: entry.bColorCount,
                     reserved: entry.bReserved,
                     planes: entry.wPlanes,
-                    raw: raw.to_vec(),
+                    raw,
                 });
             }
         }
@@ -210,7 +324,7 @@ pub fn extract_exe_icon_rgba(exe_path: &Path) -> Option<(u32, u32, Vec<u8>)> {
 
     let decoded = if best.raw.starts_with(b"\x89PNG\r\n\x1a\n") {
         let mut reader = image::ImageReader::with_format(
-            std::io::Cursor::new(&best.raw),
+            std::io::Cursor::new(best.raw),
             image::ImageFormat::Png,
         );
         reader.limits(limits);
@@ -227,7 +341,7 @@ pub fn extract_exe_icon_rgba(exe_path: &Path) -> Option<(u32, u32, Vec<u8>)> {
         ico.extend_from_slice(&best.bit_count.to_le_bytes());
         ico.extend_from_slice(&(best.raw.len() as u32).to_le_bytes());
         ico.extend_from_slice(&22u32.to_le_bytes());
-        ico.extend_from_slice(&best.raw);
+        ico.extend_from_slice(best.raw);
 
         let mut reader = image::ImageReader::with_format(
             std::io::Cursor::new(&ico),
@@ -247,14 +361,30 @@ pub fn extract_exe_icon_rgba(exe_path: &Path) -> Option<(u32, u32, Vec<u8>)> {
 
 /// Detects the SM64CoopDX version from PE `VersionInfo` (`FileVersion` / `ProductVersion`),
 /// falling back to scanning mapped binary bytes for `vX.Y(.Z)' VERSION_TEXT=`.
+/// Results are cached in memory keyed by `(exe_path, len, mtime)`.
 pub fn detect_exe_version(exe_path: &Path) -> Option<String> {
+    let stamp = file_stamp(exe_path)?;
+    let mem_cache = EXE_VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((cached_stamp, cached_ver)) = mem_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(exe_path)
+    {
+        if *cached_stamp == stamp {
+            return cached_ver.clone();
+        }
+    }
+
     let map = FileMap::open(exe_path).ok()?;
     let bytes: &[u8] = map.as_ref();
+    let ver = extract_pe_version(bytes).or_else(|| extract_embedded_version_string(bytes));
 
-    if let Some(ver) = extract_pe_version(bytes) {
-        return Some(ver);
+    let mut cache = mem_cache.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 8 {
+        cache.clear();
     }
-    extract_embedded_version_string(bytes)
+    cache.insert(exe_path.to_path_buf(), (stamp, ver.clone()));
+    ver
 }
 
 fn extract_pe_version(bytes: &[u8]) -> Option<String> {
@@ -413,25 +543,72 @@ fn read_lua_headers_from_file(path: &Path) -> LuaModHeaders {
         Ok(file) => file,
         Err(_) => return LuaModHeaders::default(),
     };
-    let mut buf = Vec::new();
-    if file
-        .take(MAX_LUA_HEADER_BYTES)
-        .read_to_end(&mut buf)
-        .is_err()
-    {
-        return LuaModHeaders::default();
+    let mut reader = BufReader::with_capacity(4096, file.take(MAX_LUA_HEADER_BYTES));
+    let mut header_bytes = Vec::with_capacity(1024);
+    let mut line_buf = Vec::with_capacity(256);
+
+    for line_idx in 0..MAX_LUA_HEADER_LINES {
+        line_buf.clear();
+        match reader.read_until(b'\n', &mut line_buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let mut slice: &[u8] = &line_buf;
+        if line_idx == 0 {
+            if let Some(stripped) = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+                slice = stripped;
+            }
+        }
+        while let Some(&last) = slice.last() {
+            if last == b'\r' || last == b'\n' {
+                slice = &slice[..slice.len() - 1];
+            } else {
+                break;
+            }
+        }
+        let trimmed_start = slice
+            .iter()
+            .position(|&b| b != b' ' && b != b'\t')
+            .map(|pos| &slice[pos..])
+            .unwrap_or(&[]);
+        if !trimmed_start.is_empty() && !trimmed_start.starts_with(b"--") {
+            break;
+        }
+        header_bytes.extend_from_slice(&line_buf);
     }
-    let content = String::from_utf8_lossy(&buf);
+
+    let content = String::from_utf8_lossy(&header_bytes);
     parse_lua_headers(&content)
 }
 
 /// Reads `amount_of_players`, `enable-mod:`, and `dynos-pack:` entries from `sm64config.txt`.
+/// Cached in memory keyed by `(config_path, len, mtime)`.
 pub fn read_config_info(config_path: &Path) -> ConfigInfo {
+    let Some(stamp) = file_stamp(config_path) else {
+        return ConfigInfo::default();
+    };
+    let mem_cache = CONFIG_INFO_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((cached_stamp, cached_info)) = mem_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(config_path)
+    {
+        if *cached_stamp == stamp {
+            return cached_info.clone();
+        }
+    }
+
     let bytes = match fs::read(config_path) {
         Ok(bytes) => bytes,
         Err(_) => return ConfigInfo::default(),
     };
-    parse_config_info_bytes(&bytes)
+    let info = parse_config_info_bytes(&bytes);
+    let mut cache = mem_cache.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 8 {
+        cache.clear();
+    }
+    cache.insert(config_path.to_path_buf(), (stamp, info.clone()));
+    info
 }
 
 fn parse_config_info_bytes(bytes: &[u8]) -> ConfigInfo {
@@ -774,7 +951,9 @@ pub fn set_mod_enabled_in_config(
     }
 
     backup_config(config_path)?;
-    write_bytes_atomic(config_path, &updated)
+    write_bytes_atomic(config_path, &updated)?;
+    invalidate_config_cache(config_path);
+    Ok(())
 }
 
 /// Replaces only `enable-mod:` and `dynos-pack:` lines in `sm64config.txt` to match a profile.
@@ -807,7 +986,9 @@ pub fn apply_profile_to_config(
     }
 
     backup_config(config_path)?;
-    write_bytes_atomic(config_path, &updated)
+    write_bytes_atomic(config_path, &updated)?;
+    invalidate_config_cache(config_path);
+    Ok(())
 }
 
 fn normalize_path_key(path: &Path) -> String {
@@ -875,7 +1056,9 @@ pub fn scan_local_mods(status: &GameStatus, manifest: &[InstalledMod]) -> Vec<In
         if !root.is_dir() {
             continue;
         }
-        let root_key = format!("{}|{}", target_kind.dir_rel(), normalize_path_key(&root));
+        // Canonicalize each scan root once instead of invoking GetFinalPathNameByHandleW per child.
+        let root_norm = normalize_path_key(&root);
+        let root_key = format!("{}|{root_norm}", target_kind.dir_rel());
         if !seen_roots.insert(root_key) {
             continue;
         }
@@ -892,12 +1075,22 @@ pub fn scan_local_mods(status: &GameStatus, manifest: &[InstalledMod]) -> Vec<In
             }
 
             let entry_path = entry.path();
-            let meta = match fs::metadata(&entry_path) {
-                Ok(meta) => meta,
-                Err(_) => continue,
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => match fs::symlink_metadata(&entry_path) {
+                    Ok(meta) => meta.file_type(),
+                    Err(_) => continue,
+                },
             };
-            let is_dir = meta.is_dir();
-            let is_file = meta.is_file();
+            let is_symlink = ft.is_symlink();
+            let (is_dir, is_file) = if is_symlink {
+                match fs::metadata(&entry_path) {
+                    Ok(meta) => (meta.is_dir(), meta.is_file()),
+                    Err(_) => continue,
+                }
+            } else {
+                (ft.is_dir(), ft.is_file())
+            };
 
             match target_kind {
                 InstallTargetKind::Mods => {
@@ -917,7 +1110,11 @@ pub fn scan_local_mods(status: &GameStatus, manifest: &[InstalledMod]) -> Vec<In
                 InstallTargetKind::Palettes => continue,
             }
 
-            let path_key = normalize_path_key(&entry_path);
+            let path_key = if is_symlink {
+                normalize_path_key(&entry_path)
+            } else {
+                format!("{root_norm}\\{}", file_name.to_ascii_lowercase())
+            };
             if !seen_paths.insert(path_key.clone()) {
                 continue;
             }
@@ -983,7 +1180,33 @@ pub fn scan_local_mods(status: &GameStatus, manifest: &[InstalledMod]) -> Vec<In
                 InstallTargetKind::Palettes => false,
             };
 
-            let size_bytes = dir_size_bytes(&entry_path);
+            let size_bytes = if is_file {
+                entry.metadata().map(|m| m.len()).unwrap_or(0)
+            } else {
+                let dir_mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
+                let size_cache = MOD_SIZE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+                let cached = size_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&path_key)
+                    .copied();
+                match cached {
+                    Some((cached_mtime, cached_size))
+                        if cached_mtime.is_some() && cached_mtime == dir_mtime =>
+                    {
+                        cached_size
+                    }
+                    _ => {
+                        let computed = dir_size_bytes(&entry_path);
+                        let mut cache = size_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        if cache.len() >= 256 {
+                            cache.clear();
+                        }
+                        cache.insert(path_key.clone(), (dir_mtime, computed));
+                        computed
+                    }
+                }
+            };
 
             let (
                 local_key,
@@ -1826,6 +2049,37 @@ mod tests {
         assert_eq!(ok_report.passed_count, 8, "items: {:?}", ok_report.items);
         assert!(ok_report.all_ok);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_config_info_cache_and_lua_early_stop_work() {
+        let root = unique_temp_dir("cache_perf");
+        let cfg = root.join("sm64config.txt");
+        fs::write(&cfg, b"amount_of_players 8\r\nenable-mod: arena\r\n").unwrap();
+
+        let first = read_config_info(&cfg);
+        assert_eq!(first.max_players, Some(8));
+        assert!(first.enabled_mods.contains("arena"));
+        let second = read_config_info(&cfg);
+        assert_eq!(second, first);
+
+        if is_game_running().is_none() {
+            set_mod_enabled_in_config(&cfg, InstallTargetKind::Mods, "cheats.lua", true).unwrap();
+            let third = read_config_info(&cfg);
+            assert!(third.enabled_mods.contains("cheats.lua"));
+        }
+
+        let lua_path = root.join("main.lua");
+        let mut lua_data = String::from("\u{feff}-- name: Early Mod\n-- description: Top line\\nTwo\n\nlocal x = 1\n");
+        lua_data.push_str("-- name: Ignored Later\n");
+        lua_data.push_str(&"-- padding line\n".repeat(5000));
+        fs::write(&lua_path, lua_data).unwrap();
+        let headers = read_lua_headers_from_file(&lua_path);
+        assert_eq!(headers.name.as_deref(), Some("Early Mod"));
+        assert_eq!(headers.description.as_deref(), Some("Top line\nTwo"));
+
+        invalidate_mod_size_cache();
         let _ = fs::remove_dir_all(&root);
     }
 }

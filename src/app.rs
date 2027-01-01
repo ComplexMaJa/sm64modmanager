@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
 use crate::catalogue::CatalogueClient;
@@ -28,11 +28,21 @@ use crate::ui::{
 };
 
 const MAX_THUMB_TEXTURES: usize = 180;
+const MAX_THUMB_UPLOADS_PER_FRAME: usize = 4;
 const MAX_FINISHED_JOBS: usize = 25;
 const MAX_NOTIFICATIONS: usize = 100;
-const GAME_POLL_INTERVAL_SEC: f64 = 3.0;
+const GAME_POLL_FOCUSED_SEC: u64 = 4;
+const GAME_POLL_UNFOCUSED_SEC: u64 = 10;
 const DEFAULT_TOAST_DURATION_SEC: f64 = 4.0;
 const ERROR_TOAST_DURATION_SEC: f64 = 6.0;
+
+enum InternalEvent {
+    GameIconLoaded(Option<(u32, u32, Vec<u8>)>),
+    ProfileImageLoaded {
+        path: String,
+        rgba: Option<(u32, u32, Vec<u8>)>,
+    },
+}
 
 struct PendingDownloadMeta {
     resource_id: u32,
@@ -75,12 +85,17 @@ pub struct ModManagerApp {
     installer: InstallerEngine,
     event_tx: mpsc::UnboundedSender<AppEvent>,
     event_rx: mpsc::UnboundedReceiver<AppEvent>,
+    internal_tx: mpsc::UnboundedSender<InternalEvent>,
+    internal_rx: mpsc::UnboundedReceiver<InternalEvent>,
+    poll_settings_tx: watch::Sender<(AppSettings, Option<String>)>,
+    window_focused: Arc<AtomicBool>,
 
     textures: ThemeTextures,
     thumb_textures: HashMap<String, TextureHandle>,
     thumb_lru_order: VecDeque<String>,
     thumb_inflight: HashSet<String>,
     thumb_failed: HashSet<String>,
+    pending_thumb_uploads: VecDeque<(String, u32, u32, Vec<u8>)>,
 
     custom_chrome: bool,
     active_nav: NavSection,
@@ -110,15 +125,18 @@ pub struct ModManagerApp {
     search_text: String,
 
     installed_mods: Vec<InstalledMod>,
+    installed_by_rid: HashMap<u32, usize>,
     installed_filter: InstalledFilter,
 
     updates: Vec<UpdateCandidate>,
+    updates_by_rid: HashMap<u32, usize>,
     checking_updates: bool,
     update_errors: Vec<String>,
 
     profiles: Vec<ModProfile>,
     selected_profile_id: Option<String>,
     profile_images: HashMap<String, TextureHandle>,
+    profile_images_inflight: HashSet<String>,
     profile_images_failed: HashSet<String>,
     profile_search: String,
     prev_profile_search: String,
@@ -134,6 +152,7 @@ pub struct ModManagerApp {
     editing_profile_rename: Option<String>,
 
     jobs: Vec<DownloadJob>,
+    active_job_by_rid: HashMap<u32, usize>,
     next_job_id: u64,
     job_id_by_resource: HashMap<u32, u64>,
     pending_downloads: HashMap<u32, PendingDownloadMeta>,
@@ -160,7 +179,6 @@ pub struct ModManagerApp {
     verifying_integrity: bool,
     integrity_report: Option<GameIntegrityReport>,
     focus_search_requested: bool,
-    last_game_poll_sec: f64,
     game_poll_inflight: Arc<AtomicBool>,
     now_sec: f64,
 }
@@ -168,6 +186,29 @@ pub struct ModManagerApp {
 fn emit_event(tx: &mpsc::UnboundedSender<AppEvent>, ctx: &Context, evt: AppEvent) {
     let _ = tx.send(evt);
     ctx.request_repaint();
+}
+
+#[derive(PartialEq, Eq)]
+struct GameStatusSig {
+    is_valid: bool,
+    is_running: bool,
+    detected_version: Option<String>,
+    max_players: Option<u32>,
+    has_baserom: bool,
+    config_path: Option<std::path::PathBuf>,
+    effective_install_mods_dir: std::path::PathBuf,
+}
+
+fn game_status_signature(gs: &GameStatus) -> GameStatusSig {
+    GameStatusSig {
+        is_valid: gs.is_valid,
+        is_running: gs.is_running,
+        detected_version: gs.detected_version.clone(),
+        max_players: gs.max_players,
+        has_baserom: gs.has_baserom,
+        config_path: gs.config_path.clone(),
+        effective_install_mods_dir: gs.effective_install_mods_dir.clone(),
+    }
 }
 
 impl ModManagerApp {
@@ -186,13 +227,17 @@ impl ModManagerApp {
         );
 
         let (event_tx, event_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (internal_tx, internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
         let (eng_tx, mut eng_rx) = mpsc::unbounded_channel::<AppEvent>();
         {
             let tx_fwd = event_tx.clone();
             let ctx_fwd = ctx.clone();
             runtime.spawn(async move {
-                while let Some(evt) = eng_rx.recv().await {
-                    let _ = tx_fwd.send(evt);
+                while let Some(first) = eng_rx.recv().await {
+                    let _ = tx_fwd.send(first);
+                    while let Ok(evt) = eng_rx.try_recv() {
+                        let _ = tx_fwd.send(evt);
+                    }
                     ctx_fwd.request_repaint();
                 }
             });
@@ -256,6 +301,60 @@ impl ModManagerApp {
         )
         .expect("Failed to initialize InstallerEngine");
 
+        // Instant stale-while-revalidate startup cache (<2ms local JSON read).
+        let cached_library_page = catalogue.load_cached_library_page();
+        let cached_featured = catalogue.load_cached_featured().unwrap_or_default();
+        let initial_catalogue_page = cached_library_page.clone();
+
+        let (poll_settings_tx, mut poll_settings_rx) =
+            watch::channel((settings.clone(), game_status.latest_upstream_version.clone()));
+        let window_focused = Arc::new(AtomicBool::new(true));
+        let game_poll_inflight = Arc::new(AtomicBool::new(false));
+        {
+            let tx_poll = event_tx.clone();
+            let ctx_poll = ctx.clone();
+            let focused_flag = Arc::clone(&window_focused);
+            let inflight_flag = Arc::clone(&game_poll_inflight);
+            let mut last_sig = game_status_signature(&game_status);
+            runtime.spawn(async move {
+                loop {
+                    let wait_secs = if focused_flag.load(Ordering::Acquire) {
+                        GAME_POLL_FOCUSED_SEC
+                    } else {
+                        GAME_POLL_UNFOCUSED_SEC
+                    };
+                    tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                    if inflight_flag
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let (cur_settings, prev_upstream) = poll_settings_rx.borrow_and_update().clone();
+                    let status_res = tokio::task::spawn_blocking(move || {
+                        let mut status = game::inspect_game(&cur_settings);
+                        status.latest_upstream_version = prev_upstream;
+                        if let (Some(det), Some(up)) = (
+                            status.detected_version.as_deref(),
+                            status.latest_upstream_version.as_deref(),
+                        ) {
+                            status.is_latest_version = Some(!versions_differ(Some(det), Some(up)));
+                        }
+                        status
+                    })
+                    .await;
+                    inflight_flag.store(false, Ordering::Release);
+                    if let Ok(status) = status_res {
+                        let sig = game_status_signature(&status);
+                        if sig != last_sig {
+                            last_sig = sig;
+                            emit_event(&tx_poll, &ctx_poll, AppEvent::GameStatusUpdated(status));
+                        }
+                    }
+                }
+            });
+        }
+
         let textures = ThemeTextures::load(&ctx);
         let now_sec = ctx.input(|i| i.time);
 
@@ -265,41 +364,49 @@ impl ModManagerApp {
             installer,
             event_tx,
             event_rx,
+            internal_tx,
+            internal_rx,
+            poll_settings_tx,
+            window_focused,
             textures,
             thumb_textures: HashMap::new(),
             thumb_lru_order: VecDeque::new(),
             thumb_inflight: HashSet::new(),
             thumb_failed: HashSet::new(),
+            pending_thumb_uploads: VecDeque::new(),
             custom_chrome,
             active_nav: NavSection::Library,
             view_mode: ViewMode::Grid,
             settings_draft: settings.clone(),
             settings,
             game_status,
-            library_page: None,
+            library_page: cached_library_page,
             library_loading: false,
             library_error: None,
             library_query: CatalogueQuery::default(),
             active_library_req_id: 0,
-            catalogue_page: None,
+            catalogue_page: initial_catalogue_page,
             catalogue_loading: false,
             catalogue_error: None,
             next_catalogue_req_id: 1,
             active_catalogue_req_id: 0,
             catalogue_req_targets: HashMap::new(),
-            featured_mods: Vec::new(),
+            featured_mods: cached_featured,
             featured_index: 0,
             featured_loading: false,
             query: CatalogueQuery::default(),
             search_text: String::new(),
             installed_mods,
+            installed_by_rid: HashMap::new(),
             installed_filter: InstalledFilter::All,
             updates: Vec::new(),
+            updates_by_rid: HashMap::new(),
             checking_updates: false,
             update_errors: Vec::new(),
             profiles,
             selected_profile_id,
             profile_images: HashMap::new(),
+            profile_images_inflight: HashSet::new(),
             profile_images_failed: HashSet::new(),
             profile_search: String::new(),
             prev_profile_search: String::new(),
@@ -314,6 +421,7 @@ impl ModManagerApp {
             rename_profile_draft: String::new(),
             editing_profile_rename: None,
             jobs: Vec::new(),
+            active_job_by_rid: HashMap::new(),
             next_job_id: 1,
             job_id_by_resource: HashMap::new(),
             pending_downloads: HashMap::new(),
@@ -337,39 +445,48 @@ impl ModManagerApp {
             verifying_integrity: false,
             integrity_report: None,
             focus_search_requested: false,
-            last_game_poll_sec: now_sec,
-            game_poll_inflight: Arc::new(AtomicBool::new(false)),
+            game_poll_inflight,
             now_sec,
         };
+        app.rebuild_installed_index();
 
-        // Best-effort cleanup of orphaned draft-*.png files left by an interrupted session.
+        // Best-effort orphan draft-*.png cleanup on background thread.
         let images_dir = storage::profile_images_dir();
-        if let Ok(entries) = std::fs::read_dir(&images_dir) {
-            let referenced: HashSet<std::path::PathBuf> = app
-                .profiles
-                .iter()
-                .filter_map(|p| p.image_path.as_deref())
-                .filter_map(|p| std::fs::canonicalize(p).ok())
-                .collect();
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let is_orphan_draft = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("draft-") && n.ends_with(".png"));
-                if is_orphan_draft {
-                    let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                    if !referenced.contains(&canon) {
-                        let _ = std::fs::remove_file(&path);
+        let referenced_images: Vec<String> = app
+            .profiles
+            .iter()
+            .filter_map(|p| p.image_path.clone())
+            .collect();
+        app.runtime.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(entries) = std::fs::read_dir(&images_dir) {
+                    let referenced: HashSet<std::path::PathBuf> = referenced_images
+                        .iter()
+                        .filter_map(|p| std::fs::canonicalize(p).ok())
+                        .collect();
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let is_orphan_draft = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("draft-") && n.ends_with(".png"));
+                        if is_orphan_draft {
+                            let canon =
+                                std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                            if !referenced.contains(&canon) {
+                                let _ = std::fs::remove_file(&path);
+                            }
+                        }
                     }
                 }
-            }
-        }
+            })
+            .await;
+        });
 
-        // Extract actual SM64CoopDX icon from the installed executable when available.
+        // Extract actual SM64CoopDX icon asynchronously off the UI thread.
         app.refresh_game_icon(&ctx);
 
-        // Load any persisted custom profile cover images.
+        // Load any persisted custom profile cover images asynchronously.
         let initial_images: Vec<String> = app
             .profiles
             .iter()
@@ -398,12 +515,56 @@ impl ModManagerApp {
     // -----------------------------------------------------------------------
 
     fn refresh_game_icon(&mut self, ctx: &Context) {
-        let icon = if self.game_status.is_valid {
-            game::extract_exe_icon_rgba(&self.game_status.exe_path)
-        } else {
-            None
-        };
-        self.textures.set_game_icon(ctx, icon);
+        if !self.game_status.is_valid {
+            self.textures.set_game_icon(ctx, None);
+            return;
+        }
+        let exe_path = self.game_status.exe_path.clone();
+        let tx = self.internal_tx.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            let icon = tokio::task::spawn_blocking(move || game::extract_exe_icon_rgba(&exe_path))
+                .await
+                .unwrap_or(None);
+            let _ = tx.send(InternalEvent::GameIconLoaded(icon));
+            ctx.request_repaint();
+        });
+    }
+
+    fn rebuild_installed_index(&mut self) {
+        self.installed_by_rid.clear();
+        for (idx, m) in self.installed_mods.iter().enumerate() {
+            if let Some(rid) = m.resource_id {
+                self.installed_by_rid.entry(rid).or_insert(idx);
+            }
+        }
+    }
+
+    fn rebuild_updates_index(&mut self) {
+        self.updates_by_rid.clear();
+        for (idx, u) in self.updates.iter().enumerate() {
+            if !u.skipped {
+                self.updates_by_rid.entry(u.resource_id).or_insert(idx);
+            }
+        }
+    }
+
+    fn rebuild_jobs_index(&mut self) {
+        self.active_job_by_rid.clear();
+        for (idx, j) in self.jobs.iter().enumerate().rev() {
+            if !j.state.is_terminal() {
+                if let Some(rid) = j.resource_id {
+                    self.active_job_by_rid.entry(rid).or_insert(idx);
+                }
+            }
+        }
+    }
+
+    fn sync_poll_settings(&self) {
+        let _ = self.poll_settings_tx.send((
+            self.settings.clone(),
+            self.game_status.latest_upstream_version.clone(),
+        ));
     }
 
     fn alloc_job_id(&mut self) -> u64 {
@@ -454,15 +615,17 @@ impl ModManagerApp {
         let manifest = storage::load_manifest();
         self.installed_mods = game::scan_local_mods(&self.game_status, &manifest);
         self.sync_update_flags_on_installed();
+        self.rebuild_installed_index();
     }
 
     fn sync_update_flags_on_installed(&mut self) {
+        self.rebuild_updates_index();
         for m in &mut self.installed_mods {
-            if let Some(upd) = self
-                .updates
-                .iter()
-                .find(|u| u.local_key == m.local_key || m.resource_id == Some(u.resource_id))
-            {
+            let matched = m
+                .resource_id
+                .and_then(|rid| self.updates.iter().find(|u| u.resource_id == rid))
+                .or_else(|| self.updates.iter().find(|u| u.local_key == m.local_key));
+            if let Some(upd) = matched {
                 m.latest_version = Some(upd.latest_version.clone());
                 m.update_available = !upd.skipped;
                 m.skipped_update_version = if upd.skipped {
@@ -478,9 +641,7 @@ impl ModManagerApp {
     }
 
     fn has_active_job_for(&self, resource_id: u32) -> bool {
-        self.jobs
-            .iter()
-            .any(|j| j.resource_id == Some(resource_id) && !j.state.is_terminal())
+        self.active_job_by_rid.contains_key(&resource_id)
             || self.pending_downloads.contains_key(&resource_id)
             || self.pending_install_after_detail.contains_key(&resource_id)
             || self.pending_dep_checks.contains_key(&resource_id)
@@ -525,30 +686,37 @@ impl ModManagerApp {
         let trimmed = path.trim();
         if trimmed.is_empty()
             || self.profile_images.contains_key(trimmed)
+            || self.profile_images_inflight.contains(trimmed)
             || self.profile_images_failed.contains(trimmed)
         {
             return;
         }
-        match storage::load_profile_image_rgba(Path::new(trimmed)) {
-            Ok((w, h, rgba)) => {
-                let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-                let tex = ctx.load_texture(
-                    format!("profile_cover:{trimmed}"),
-                    img,
-                    TextureOptions::LINEAR,
-                );
-                self.profile_images.insert(trimmed.to_string(), tex);
-            }
-            Err(err) => {
-                warn!("Failed to load profile cover image {trimmed}: {err:#}");
-                self.profile_images_failed.insert(trimmed.to_string());
-            }
-        }
+        let owned = trimmed.to_string();
+        self.profile_images_inflight.insert(owned.clone());
+        let tx = self.internal_tx.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            let path_for_io = owned.clone();
+            let rgba = tokio::task::spawn_blocking(move || {
+                match storage::load_profile_image_rgba(Path::new(&path_for_io)) {
+                    Ok(img) => Some(img),
+                    Err(err) => {
+                        warn!("Failed to load profile cover image {path_for_io}: {err:#}");
+                        None
+                    }
+                }
+            })
+            .await
+            .unwrap_or(None);
+            let _ = tx.send(InternalEvent::ProfileImageLoaded { path: owned, rgba });
+            ctx.request_repaint();
+        });
     }
 
     fn reload_profile_image(&mut self, ctx: &Context, path: &str) {
         let trimmed = path.trim();
         self.profile_images.remove(trimmed);
+        self.profile_images_inflight.remove(trimmed);
         self.profile_images_failed.remove(trimmed);
         self.ensure_profile_image_loaded(ctx, trimmed);
     }
@@ -1300,6 +1468,7 @@ impl ModManagerApp {
                 }
             });
         }
+        self.rebuild_jobs_index();
     }
 
     // -----------------------------------------------------------------------
@@ -1307,6 +1476,39 @@ impl ModManagerApp {
     // -----------------------------------------------------------------------
 
     fn drain_events(&mut self, ctx: &Context) {
+        while let Ok(ievt) = self.internal_rx.try_recv() {
+            match ievt {
+                InternalEvent::GameIconLoaded(icon) => {
+                    self.textures.set_game_icon(ctx, icon);
+                }
+                InternalEvent::ProfileImageLoaded { path, rgba } => {
+                    self.profile_images_inflight.remove(&path);
+                    match rgba {
+                        Some((w, h, bytes))
+                            if w > 0
+                                && h > 0
+                                && bytes.len()
+                                    == (w as usize).saturating_mul(h as usize).saturating_mul(4) =>
+                        {
+                            let img = ColorImage::from_rgba_unmultiplied(
+                                [w as usize, h as usize],
+                                &bytes,
+                            );
+                            let tex = ctx.load_texture(
+                                format!("profile_cover:{path}"),
+                                img,
+                                TextureOptions::LINEAR,
+                            );
+                            self.profile_images.insert(path, tex);
+                        }
+                        _ => {
+                            self.profile_images_failed.insert(path);
+                        }
+                    }
+                }
+            }
+        }
+
         while let Ok(evt) = self.event_rx.try_recv() {
             match evt {
                 AppEvent::CatalogueLoaded { req_id, result } => {
@@ -1584,24 +1786,8 @@ impl ModManagerApp {
                         self.thumb_failed.insert(url);
                         continue;
                     }
-
-                    let img = ColorImage::from_rgba_unmultiplied(
-                        [width as usize, height as usize],
-                        &rgba,
-                    );
-                    let handle =
-                        ctx.load_texture(format!("thumb:{url}"), img, TextureOptions::LINEAR);
-                    if self.thumb_textures.contains_key(&url) {
-                        self.thumb_lru_order.retain(|u| u != &url);
-                    }
-                    self.thumb_textures.insert(url.clone(), handle);
-                    self.thumb_lru_order.push_back(url);
-
-                    while self.thumb_lru_order.len() > MAX_THUMB_TEXTURES {
-                        if let Some(evicted) = self.thumb_lru_order.pop_front() {
-                            self.thumb_textures.remove(&evicted);
-                        }
-                    }
+                    self.pending_thumb_uploads
+                        .push_back((url, width, height, rgba));
                 }
                 AppEvent::DownloadProgress(job) => {
                     self.upsert_job(job);
@@ -1615,6 +1801,7 @@ impl ModManagerApp {
                     if let Some(rid) = mod_info.resource_id {
                         self.job_id_by_resource.remove(&rid);
                         self.updates.retain(|u| u.resource_id != rid);
+                        self.rebuild_updates_index();
                         let removed_skip = self.settings.skipped_updates.remove(&rid).is_some();
                         self.settings_draft.skipped_updates.remove(&rid);
                         if removed_skip {
@@ -1626,13 +1813,14 @@ impl ModManagerApp {
                     }
                     // Clear resolved deps cache so newly installed libraries flip green immediately.
                     self.resolved_deps_cache.clear();
-                    self.refresh_local_mods_sync();
+                    self.spawn_game_rescan(ctx, true);
                 }
                 AppEvent::ModRemoved { local_key, result } => match result {
                     Ok(()) => {
                         self.updates.retain(|u| u.local_key != local_key);
+                        self.rebuild_updates_index();
                         self.resolved_deps_cache.clear();
-                        self.refresh_local_mods_sync();
+                        self.spawn_game_rescan(ctx, true);
                         self.push_toast(NotificationKind::Success, "Mod removed.");
                     }
                     Err(err) => {
@@ -1677,6 +1865,7 @@ impl ModManagerApp {
                 AppEvent::LocalModsScanned(mods) => {
                     self.installed_mods = mods;
                     self.sync_update_flags_on_installed();
+                    self.rebuild_installed_index();
                 }
                 AppEvent::UpstreamGameVersion(result) => {
                     self.checking_game_update = false;
@@ -1709,6 +1898,7 @@ impl ModManagerApp {
                                     );
                                 }
                             }
+                            self.sync_poll_settings();
                         }
                         Err(err) => {
                             warn!("Upstream SM64CoopDX version check failed: {err}");
@@ -1754,6 +1944,7 @@ impl ModManagerApp {
                     self.thumb_lru_order.clear();
                     self.thumb_inflight.clear();
                     self.thumb_failed.clear();
+                    self.pending_thumb_uploads.clear();
                     self.spawn_compute_cache_size(ctx);
                     self.push_toast(
                         NotificationKind::Success,
@@ -1764,6 +1955,31 @@ impl ModManagerApp {
                     self.cache_size_bytes = size;
                 }
             }
+        }
+
+        // Upload at most MAX_THUMB_UPLOADS_PER_FRAME textures per frame to prevent OpenGL hitches.
+        let mut uploaded = 0usize;
+        while uploaded < MAX_THUMB_UPLOADS_PER_FRAME {
+            let Some((url, width, height, rgba)) = self.pending_thumb_uploads.pop_front() else {
+                break;
+            };
+            let img =
+                ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba);
+            let handle = ctx.load_texture(format!("thumb:{url}"), img, TextureOptions::LINEAR);
+            if self.thumb_textures.contains_key(&url) {
+                self.thumb_lru_order.retain(|u| u != &url);
+            }
+            self.thumb_textures.insert(url.clone(), handle);
+            self.thumb_lru_order.push_back(url);
+            while self.thumb_lru_order.len() > MAX_THUMB_TEXTURES {
+                if let Some(evicted) = self.thumb_lru_order.pop_front() {
+                    self.thumb_textures.remove(&evicted);
+                }
+            }
+            uploaded += 1;
+        }
+        if !self.pending_thumb_uploads.is_empty() {
+            ctx.request_repaint();
         }
     }
 
@@ -2523,6 +2739,7 @@ impl ModManagerApp {
                 }
                 UiAction::ClearFinishedJobs => {
                     self.jobs.retain(|j| !j.state.is_terminal());
+                    self.rebuild_jobs_index();
                 }
                 UiAction::MarkAllNotificationsRead => {
                     for n in &mut self.notifications {
@@ -3028,6 +3245,7 @@ impl ModManagerApp {
             self.refresh_local_mods_sync();
             self.refresh_game_icon(ctx);
         }
+        self.sync_poll_settings();
         if chrome_changed {
             self.push_toast(
                 NotificationKind::Info,
@@ -3049,12 +3267,9 @@ impl eframe::App for ModManagerApp {
         self.toasts
             .retain(|t| now - t.created_at_sec <= t.duration_sec + 0.4);
 
-        // Periodic background game-running / version poll (~3s).
-        if now - self.last_game_poll_sec >= GAME_POLL_INTERVAL_SEC {
-            self.last_game_poll_sec = now;
-            self.spawn_game_rescan(ctx, false);
-        }
-        ctx.request_repaint_after(Duration::from_secs(3));
+        // Keep background poll cadence synced with focus state without waking the GPU while idle.
+        self.window_focused
+            .store(ctx.input(|i| i.focused), Ordering::Release);
 
         // Global F5 shortcut refreshes current view.
         let mut actions = Vec::new();
@@ -3113,8 +3328,10 @@ impl eframe::App for ModManagerApp {
                 },
                 search_text: &mut self.search_text,
                 installed_mods: &self.installed_mods,
+                installed_by_rid: &self.installed_by_rid,
                 installed_filter: self.installed_filter,
                 updates: &self.updates,
+                updates_by_rid: &self.updates_by_rid,
                 checking_updates: self.checking_updates,
                 update_errors: &self.update_errors,
                 profiles: &self.profiles,
@@ -3132,6 +3349,7 @@ impl eframe::App for ModManagerApp {
                 rename_profile_draft: &mut self.rename_profile_draft,
                 editing_profile_rename: self.editing_profile_rename.as_deref(),
                 jobs: &self.jobs,
+                active_job_by_rid: &self.active_job_by_rid,
                 notifications: &self.notifications,
                 toasts: &self.toasts,
                 modal: &self.modal,

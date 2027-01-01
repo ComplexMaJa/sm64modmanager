@@ -257,8 +257,10 @@ pub struct UiState<'a> {
     pub query: &'a CatalogueQuery,
     pub search_text: &'a mut String,
     pub installed_mods: &'a [InstalledMod],
+    pub installed_by_rid: &'a HashMap<u32, usize>,
     pub installed_filter: InstalledFilter,
     pub updates: &'a [UpdateCandidate],
+    pub updates_by_rid: &'a HashMap<u32, usize>,
     pub checking_updates: bool,
     pub update_errors: &'a [String],
     pub profiles: &'a [ModProfile],
@@ -268,6 +270,7 @@ pub struct UiState<'a> {
     pub rename_profile_draft: &'a mut String,
     pub editing_profile_rename: Option<&'a str>,
     pub jobs: &'a [DownloadJob],
+    pub active_job_by_rid: &'a HashMap<u32, usize>,
     pub notifications: &'a [AppNotification],
     pub toasts: &'a [AppToast],
     pub modal: &'a ModalState,
@@ -303,21 +306,21 @@ impl<'a> UiState<'a> {
     }
 
     pub fn installed_match(&self, summary: &ModSummary) -> Option<&'a InstalledMod> {
-        self.installed_mods
-            .iter()
-            .find(|m| m.resource_id == Some(summary.id))
+        self.installed_by_rid
+            .get(&summary.id)
+            .and_then(|&idx| self.installed_mods.get(idx))
     }
 
     pub fn update_match(&self, summary: &ModSummary) -> Option<&'a UpdateCandidate> {
-        self.updates
-            .iter()
-            .find(|u| u.resource_id == summary.id && !u.skipped)
+        self.updates_by_rid
+            .get(&summary.id)
+            .and_then(|&idx| self.updates.get(idx))
     }
 
     pub fn active_job_for(&self, resource_id: u32) -> Option<&'a DownloadJob> {
-        self.jobs.iter().rev().find(|j| {
-            j.resource_id == Some(resource_id) && !j.state.is_terminal()
-        })
+        self.active_job_by_rid
+            .get(&resource_id)
+            .and_then(|&idx| self.jobs.get(idx))
     }
 
     pub fn active_profile(&self) -> Option<&'a ModProfile> {

@@ -1,6 +1,6 @@
 [package]
 name = "sm64modmanager"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 description = "Desktop mod manager and launcher for Super Mario 64 Coop Deluxe (SM64CoopDX)"
 authors = ["SM64CoopDX Mod Manager Contributors"]
@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
 egui = "0.31"
-reqwest = { version = "0.12", default-features = false, features = ["native-tls", "stream", "gzip", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "stream", "gzip", "json", "http2"] }
 tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync", "time", "macros"] }
 futures-util = "0.3"
 scraper = "0.22"

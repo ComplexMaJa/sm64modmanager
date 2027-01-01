@@ -4,6 +4,18 @@ All notable changes to **SM64CoopDX Mod Manager & Launcher** are documented in t
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2027-01-02
+
+### Performance
+- **Instant stale-while-revalidate startup**: Persists default Library and Featured catalogue snapshots under `cache/catalogue/` so cached mod cards, ratings, and thumbnails appear on frame 1 while refreshing silently in the background (`298 ms` warm window startup, full Library rendered at `469 ms`).
+- **Faster catalogue fetching & thumbnail loading**: Split network concurrency into dedicated `html_sem(4)`, `thumb_sem(10)` (~4× faster 20-icon bursts), and `github_sem(4)` semaphores; enabled `reqwest` HTTP/2, TCP keepalive/nodelay, and tuned connection pooling; added bounded LRU+TTL in-memory caches (`listings`, `featured`, `detail`, `download_options`, `upstream_version`); added `watch`-based singleflight request coalescing; parallelized mod detail + `/history` requests via `tokio::join!`; cached all CSS selectors, regexes, and base URL in `OnceLock`; and stored compact downscaled thumbnails with `FilterType::Triangle`.
+- **Faster downloads & extraction**: Buffered async download writes (`256 KiB` `BufWriter`), switched async download path to `tokio::fs`, dropped the download semaphore before extraction (separate `extract_sem(2)`), canonicalized `staging_dir` once per zip archive while keeping full Windows 8.3 short-path and zip-slip safety, buffered zip reads/writes with a hoisted reusable `256 KiB` copy buffer, used `by_index_raw` in pass-1 validation, memoized created parent directories, accumulated extracted bytes directly, and added `.no_gzip()` + TCP tuning on the binary download client.
+- **Lower idle CPU & zero UI hitches**: Cached `sm64coopdx.exe` version and extracted icon (persisted PNG) by `(path, len, mtime)`; cached `sm64config.txt` parsing; reused a single `sysinfo::System` instance; cached mod folder sizes with `entry.file_type()`/`entry.metadata()` and early-stopping Lua header reads; offloaded icon extraction, cover decoding, orphan draft cleanup, and post-install/remove rescans to `spawn_blocking`; batched GPU thumbnail uploads (`4`/frame); replaced unconditional 3s UI wakeups with a smart background Tokio poll (`4s` focused / `10s` unfocused, waking only on status changes); reused decoded `app_star_icon.png` RGBA via `OnceLock`; and switched card/row state lookups to O(1) `HashMap`s (`0.03%` total idle CPU, `113 MB` flat RAM).
+- **Profiles image I/O**: Fast-pathed `copy_profile_image` for normalized local covers and switched cover PNG encoding to fast deflate compression.
+
+### Fixed
+- Silenced Windows GUI release `tracing_subscriber` stderr closed-pipe panics by routing release tracing logs to `std::io::sink` (debug builds keep stderr logging).
+
 ## [1.0.1] - 2027-01-02
 
 ### Added

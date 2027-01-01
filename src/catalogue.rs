@@ -3,21 +3,24 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::stream::{self, StreamExt};
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
+use image::ImageEncoder;
 use regex::Regex;
 use reqwest::header::{ACCEPT, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode};
 use scraper::node::Node;
 use scraper::{ElementRef, Html, Selector};
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 use tracing::{debug, warn};
 use url::Url;
 
@@ -29,12 +32,25 @@ use crate::models::{
     UPSTREAM_VERSION_URL, USER_AGENT,
 };
 
-const MAX_POLITE_CONCURRENCY: usize = 4;
-const MAX_META_CONCURRENCY: usize = 3;
+const MAX_HTML_CONCURRENCY: usize = 4;
+const MAX_THUMB_CONCURRENCY: usize = 10;
+const MAX_GITHUB_CONCURRENCY: usize = 4;
 const MAX_GALLERY_IMAGES: usize = 8;
 const MAX_THUMBNAIL_DIM: u32 = 640;
 const MAX_THUMBNAIL_BYTES: usize = 25 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
+
+const LISTING_CACHE_TTL: Duration = Duration::from_secs(3 * 60);
+const LISTING_CACHE_MAX: usize = 32;
+const FEATURED_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const DETAIL_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const DETAIL_CACHE_MAX: usize = 64;
+const DOWNLOAD_OPTS_CACHE_TTL: Duration = Duration::from_secs(2 * 60);
+const DOWNLOAD_OPTS_CACHE_MAX: usize = 64;
+const UPSTREAM_VERSION_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+
+const SWR_LIBRARY_FILE: &str = "library_page.json";
+const SWR_FEATURED_FILE: &str = "featured.json";
 
 const KNOWN_LIBRARIES: &[(u32, &str, &str)] = &[
     (149, "character-select", "Character Select"),
@@ -60,11 +76,124 @@ const DEP_KEYWORDS: &[&str] = &[
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+struct CacheEntry<V> {
+    value: V,
+    expires_at: Instant,
+    last_used: u64,
+}
+
+struct TtlCache<V> {
+    ttl: Duration,
+    max_entries: usize,
+    tick: u64,
+    map: HashMap<String, CacheEntry<V>>,
+}
+
+impl<V> TtlCache<V> {
+    fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            ttl,
+            max_entries: max_entries.max(1),
+            tick: 0,
+            map: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<V>
+    where
+        V: Clone,
+    {
+        let now = Instant::now();
+        let expired = self.map.get(key).is_some_and(|e| now >= e.expires_at);
+        if expired {
+            self.map.remove(key);
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.map.get_mut(key)?;
+        entry.last_used = tick;
+        Some(entry.value.clone())
+    }
+
+    fn insert(&mut self, key: String, value: V) {
+        let now = Instant::now();
+        if self.map.len() >= self.max_entries && !self.map.contains_key(&key) {
+            self.map.retain(|_, e| now < e.expires_at);
+            while self.map.len() >= self.max_entries {
+                let oldest_key = self
+                    .map
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest_key {
+                    self.map.remove(&k);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.map.insert(
+            key,
+            CacheEntry {
+                value,
+                expires_at: now + self.ttl,
+                last_used: self.tick,
+            },
+        );
+    }
+}
+
+type SharedResult<T> = std::result::Result<T, String>;
+type InflightMap<T> = Mutex<HashMap<String, watch::Receiver<Option<SharedResult<T>>>>>;
+type ThumbData = (u32, u32, Vec<u8>);
+
+enum SingleflightRole<T> {
+    Leader(watch::Sender<Option<SharedResult<T>>>),
+    Waiter(watch::Receiver<Option<SharedResult<T>>>),
+}
+
+struct InflightGuard<'a, T> {
+    map: &'a InflightMap<T>,
+    key: String,
+    active: bool,
+}
+
+impl<T> Drop for InflightGuard<'_, T> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.key);
+        }
+    }
+}
+
+fn acquire_singleflight<T>(map: &InflightMap<T>, key: &str) -> SingleflightRole<T> {
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rx) = guard.get(key) {
+        return SingleflightRole::Waiter(rx.clone());
+    }
+    let (tx, rx) = watch::channel(None);
+    guard.insert(key.to_string(), rx);
+    SingleflightRole::Leader(tx)
+}
+
 struct CatalogueInner {
     http: Client,
     no_redirect_http: Client,
     thumb_cache_dir: PathBuf,
-    semaphore: Arc<Semaphore>,
+    swr_cache_dir: Option<PathBuf>,
+    html_sem: Arc<Semaphore>,
+    thumb_sem: Arc<Semaphore>,
+    github_sem: Arc<Semaphore>,
+    listing_cache: Mutex<TtlCache<CataloguePage>>,
+    featured_cache: Mutex<TtlCache<Vec<ModSummary>>>,
+    detail_cache: Mutex<TtlCache<(ModDetail, bool)>>,
+    download_options_cache: Mutex<TtlCache<Vec<DownloadOption>>>,
+    upstream_version_cache: Mutex<TtlCache<String>>,
+    thumb_inflight: InflightMap<Arc<ThumbData>>,
+    detail_inflight: InflightMap<ModDetail>,
 }
 
 #[derive(Clone)]
@@ -83,18 +212,35 @@ impl CatalogueClient {
             })?;
         }
 
+        let swr_cache_dir = if thumb_cache_dir.as_os_str().is_empty() {
+            None
+        } else {
+            thumb_cache_dir
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join("catalogue"))
+        };
+
         let http = Client::builder()
             .user_agent(USER_AGENT)
-            .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(25))
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(20))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(16)
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(30))
             .redirect(Policy::limited(10))
             .build()
             .context("Failed to build HTTP client")?;
 
         let no_redirect_http = Client::builder()
             .user_agent(USER_AGENT)
-            .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(25))
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(20))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(30))
             .redirect(Policy::none())
             .build()
             .context("Failed to build no-redirect HTTP client")?;
@@ -104,13 +250,38 @@ impl CatalogueClient {
                 http,
                 no_redirect_http,
                 thumb_cache_dir,
-                semaphore: Arc::new(Semaphore::new(MAX_POLITE_CONCURRENCY)),
+                swr_cache_dir,
+                html_sem: Arc::new(Semaphore::new(MAX_HTML_CONCURRENCY)),
+                thumb_sem: Arc::new(Semaphore::new(MAX_THUMB_CONCURRENCY)),
+                github_sem: Arc::new(Semaphore::new(MAX_GITHUB_CONCURRENCY)),
+                listing_cache: Mutex::new(TtlCache::new(LISTING_CACHE_TTL, LISTING_CACHE_MAX)),
+                featured_cache: Mutex::new(TtlCache::new(FEATURED_CACHE_TTL, 4)),
+                detail_cache: Mutex::new(TtlCache::new(DETAIL_CACHE_TTL, DETAIL_CACHE_MAX)),
+                download_options_cache: Mutex::new(TtlCache::new(
+                    DOWNLOAD_OPTS_CACHE_TTL,
+                    DOWNLOAD_OPTS_CACHE_MAX,
+                )),
+                upstream_version_cache: Mutex::new(TtlCache::new(UPSTREAM_VERSION_CACHE_TTL, 1)),
+                thumb_inflight: Mutex::new(HashMap::new()),
+                detail_inflight: Mutex::new(HashMap::new()),
             }),
         })
     }
 
     pub fn cache_dir(&self) -> &Path {
         &self.inner.thumb_cache_dir
+    }
+
+    /// Loads the last persisted default Library page for instant stale-while-revalidate startup.
+    pub fn load_cached_library_page(&self) -> Option<CataloguePage> {
+        let dir = self.inner.swr_cache_dir.as_deref()?;
+        read_swr_json(&dir.join(SWR_LIBRARY_FILE))
+    }
+
+    /// Loads the last persisted featured mods list for instant stale-while-revalidate startup.
+    pub fn load_cached_featured(&self) -> Option<Vec<ModSummary>> {
+        let dir = self.inner.swr_cache_dir.as_deref()?;
+        read_swr_json(&dir.join(SWR_FEATURED_FILE))
     }
 
     pub async fn fetch_listing(&self, query: &CatalogueQuery) -> Result<CataloguePage> {
@@ -120,16 +291,51 @@ impl CatalogueClient {
         }
 
         let url = build_listing_url(query, page)?;
+        let cache_key = format!("browse:{}:{url}", u8::from(query.featured_only));
+        if let Some(cached) = self
+            .inner
+            .listing_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+        {
+            return Ok(cached);
+        }
+
         let html = self.get_text(&url).await?;
         let mut parsed = parse_listing_page(&html, page, query.featured_only);
         if page == 1 && parsed.total_pages == 1 {
             parsed.total_items = Some(parsed.items.len() as u32);
         }
+
+        self.inner
+            .listing_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cache_key, parsed.clone());
+
+        if is_default_library_query(query, page) {
+            if let Some(dir) = self.inner.swr_cache_dir.clone() {
+                spawn_persist_swr_json(dir, SWR_LIBRARY_FILE, parsed.clone());
+            }
+        }
+
         Ok(parsed)
     }
 
     async fn fetch_search(&self, query: &CatalogueQuery, page: u32) -> Result<CataloguePage> {
         let search_url = build_search_url(query)?;
+        let cache_key = format!("search:{page}:{:?}:{search_url}", query.sort);
+        if let Some(cached) = self
+            .inner
+            .listing_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+        {
+            return Ok(cached);
+        }
+
         let (final_url, first_html) = self.get_text_with_url(&search_url).await?;
 
         let html = if page > 1
@@ -155,10 +361,28 @@ impl CatalogueClient {
             parsed.total_items = Some(parsed.items.len() as u32);
         }
         sort_search_items(&mut parsed.items, query.sort);
+
+        self.inner
+            .listing_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cache_key, parsed.clone());
+
         Ok(parsed)
     }
 
     pub async fn fetch_featured(&self) -> Result<Vec<ModSummary>> {
+        const FEATURED_KEY: &str = "featured";
+        if let Some(cached) = self
+            .inner
+            .featured_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(FEATURED_KEY)
+        {
+            return Ok(cached);
+        }
+
         let query = CatalogueQuery {
             featured_only: true,
             sort: SortOrder::LastUpdated,
@@ -166,7 +390,19 @@ impl CatalogueClient {
             ..Default::default()
         };
         let page = self.fetch_listing(&query).await?;
-        Ok(page.items)
+        let items = page.items;
+
+        self.inner
+            .featured_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(FEATURED_KEY.to_string(), items.clone());
+
+        if let Some(dir) = self.inner.swr_cache_dir.clone() {
+            spawn_persist_swr_json(dir, SWR_FEATURED_FILE, items.clone());
+        }
+
+        Ok(items)
     }
 
     pub async fn fetch_detail(
@@ -186,23 +422,118 @@ impl CatalogueClient {
         url_hint: Option<&str>,
         include_history: bool,
     ) -> Result<ModDetail> {
-        let url = resolve_detail_url(resource_id, slug_hint, url_hint);
-        let (final_url, html) = self.get_text_with_url(&url).await?;
-        let mut detail = parse_detail_page(&html, resource_id, final_url.as_str())
-            .with_context(|| format!("Failed to parse detail page for mod {resource_id}"))?;
+        let cache_key = resource_id.to_string();
+        let cached_entry = self
+            .inner
+            .detail_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key);
 
-        if include_history {
-            if let Some(hist_url) = build_history_url(&detail.summary.url) {
+        if let Some((cached_detail, has_history)) = &cached_entry {
+            if !include_history || *has_history {
+                return Ok(cached_detail.clone());
+            }
+        }
+
+        let inflight_key = format!("{resource_id}:{}", u8::from(include_history));
+        let tx = match acquire_singleflight(&self.inner.detail_inflight, &inflight_key) {
+            SingleflightRole::Leader(tx) => tx,
+            SingleflightRole::Waiter(mut rx) => loop {
+                if let Some(res) = rx.borrow().clone() {
+                    return res.map_err(|msg| anyhow!("{msg}"));
+                }
+                if rx.changed().await.is_err() {
+                    bail!("Coalesced detail request cancelled for mod {resource_id}");
+                }
+            },
+        };
+        let _guard = InflightGuard {
+            map: &self.inner.detail_inflight,
+            key: inflight_key,
+            active: true,
+        };
+
+        let result = if let Some((mut cached_detail, _)) = cached_entry {
+            // Light detail was already cached; only fetch /history to upgrade it.
+            if let Some(hist_url) = build_history_url(&cached_detail.summary.url) {
                 match self.get_text(&hist_url).await {
                     Ok(hist_html) => {
-                        detail.version_history = parse_history_page(&hist_html);
+                        cached_detail.version_history = parse_history_page(&hist_html);
                     }
                     Err(err) => {
-                        debug!("Version history unavailable for {}: {err:#}", detail.summary.id);
+                        debug!("Version history unavailable for {}: {err:#}", cached_detail.summary.id);
                     }
                 }
             }
-        }
+            self.inner
+                .detail_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key, (cached_detail.clone(), true));
+            Ok(cached_detail)
+        } else {
+            self.fetch_detail_uncached(resource_id, slug_hint, url_hint, include_history, cache_key)
+                .await
+        };
+
+        let _ = tx.send(Some(result.as_ref().map(Clone::clone).map_err(|e| format!("{e:#}"))));
+        result
+    }
+
+    async fn fetch_detail_uncached(
+        &self,
+        resource_id: u32,
+        slug_hint: Option<&str>,
+        url_hint: Option<&str>,
+        include_history: bool,
+        cache_key: String,
+    ) -> Result<ModDetail> {
+        let url = resolve_detail_url(resource_id, slug_hint, url_hint);
+        let can_parallel_history = include_history && has_canonical_slug(&url);
+
+        let detail = if can_parallel_history {
+            let hist_url = build_history_url(&url);
+            let (detail_res, hist_res) = tokio::join!(self.get_text_with_url(&url), async {
+                match hist_url {
+                    Some(h) => Some(self.get_text(&h).await),
+                    None => None,
+                }
+            });
+            let (final_url, html) = detail_res?;
+            let mut parsed = parse_detail_page(&html, resource_id, final_url.as_str())
+                .with_context(|| format!("Failed to parse detail page for mod {resource_id}"))?;
+            if let Some(res) = hist_res {
+                match res {
+                    Ok(hist_html) => parsed.version_history = parse_history_page(&hist_html),
+                    Err(err) => {
+                        debug!("Version history unavailable for {}: {err:#}", parsed.summary.id);
+                    }
+                }
+            }
+            parsed
+        } else {
+            let (final_url, html) = self.get_text_with_url(&url).await?;
+            let mut parsed = parse_detail_page(&html, resource_id, final_url.as_str())
+                .with_context(|| format!("Failed to parse detail page for mod {resource_id}"))?;
+            if include_history {
+                if let Some(hist_url) = build_history_url(&parsed.summary.url) {
+                    match self.get_text(&hist_url).await {
+                        Ok(hist_html) => parsed.version_history = parse_history_page(&hist_html),
+                        Err(err) => {
+                            debug!("Version history unavailable for {}: {err:#}", parsed.summary.id);
+                        }
+                    }
+                }
+            }
+            parsed
+        };
+
+        self.inner
+            .detail_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cache_key, (detail.clone(), include_history));
 
         Ok(detail)
     }
@@ -212,13 +543,13 @@ impl CatalogueClient {
         deps: Vec<ModDependency>,
         installed: &[InstalledMod],
     ) -> Vec<ModDependency> {
-        let installed_owned: Vec<InstalledMod> = installed.to_vec();
+        let installed_arc: Arc<[InstalledMod]> = Arc::from(installed.to_vec());
         let client = self.clone();
 
         stream::iter(deps.into_iter().enumerate())
             .map(|(idx, mut dep)| {
                 let client = client.clone();
-                let installed_ref = installed_owned.clone();
+                let installed_ref = Arc::clone(&installed_arc);
                 async move {
                     let mut external_only = false;
                     match client
@@ -275,7 +606,7 @@ impl CatalogueClient {
                     (idx, dep)
                 }
             })
-            .buffer_unordered(MAX_META_CONCURRENCY)
+            .buffer_unordered(MAX_HTML_CONCURRENCY)
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -291,15 +622,26 @@ impl CatalogueClient {
         title_hint: &str,
     ) -> Result<Vec<DownloadOption>> {
         let initial_url = build_download_endpoint(mod_url, resource_id)?;
+        if let Some(cached) = self
+            .inner
+            .download_options_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&initial_url)
+        {
+            return Ok(cached);
+        }
+
+        let cache_key = initial_url.clone();
         let mut current_url = initial_url;
 
         for _ in 0..MAX_REDIRECT_HOPS {
             let _permit = self
                 .inner
-                .semaphore
+                .html_sem
                 .acquire()
                 .await
-                .context("Catalogue semaphore closed")?;
+                .context("Catalogue HTML semaphore closed")?;
 
             let resp = self
                 .inner
@@ -336,7 +678,13 @@ impl CatalogueClient {
                     continue;
                 }
 
-                return self.resolve_external_redirect(&target_url).await;
+                let options = self.resolve_external_redirect(&target_url).await?;
+                self.inner
+                    .download_options_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key, options.clone());
+                return Ok(options);
             }
 
             if !status.is_success() {
@@ -359,6 +707,11 @@ impl CatalogueClient {
                 if options.is_empty() {
                     bail!("Download page returned HTML without recognizable file links ({current_url})");
                 }
+                self.inner
+                    .download_options_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key, options.clone());
                 return Ok(options);
             }
 
@@ -382,13 +735,19 @@ impl CatalogueClient {
                 .map(|rid| format!("direct-{rid}"))
                 .unwrap_or_else(|| format!("direct-{}", short_hash(&current_url)));
 
-            return Ok(vec![DownloadOption {
+            let options = vec![DownloadOption {
                 id,
                 filename,
                 size_bytes,
                 url: current_url,
                 is_github_asset: false,
-            }]);
+            }];
+            self.inner
+                .download_options_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key, options.clone());
+            return Ok(options);
         }
 
         bail!("Too many redirects while resolving download for {mod_url}")
@@ -422,10 +781,10 @@ impl CatalogueClient {
     ) -> Result<Vec<DownloadOption>> {
         let _permit = self
             .inner
-            .semaphore
+            .github_sem
             .acquire()
             .await
-            .context("Catalogue semaphore closed")?;
+            .context("Catalogue GitHub semaphore closed")?;
 
         let resp = self
             .inner
@@ -485,13 +844,48 @@ impl CatalogueClient {
     pub async fn fetch_thumbnail(&self, url: &str) -> Result<(u32, u32, Vec<u8>)> {
         let abs_url = absolutize_url(url)
             .ok_or_else(|| anyhow!("Invalid thumbnail URL: {url}"))?;
-        let cache_path = self.thumb_cache_path(&abs_url);
 
-        if let Ok(cached_bytes) = tokio::fs::read(&cache_path).await {
-            let decoded =
-                tokio::task::spawn_blocking(move || decode_and_downscale_image(&cached_bytes))
-                    .await
-                    .context("Image decode task panicked")?;
+        let tx = match acquire_singleflight(&self.inner.thumb_inflight, &abs_url) {
+            SingleflightRole::Leader(tx) => tx,
+            SingleflightRole::Waiter(mut rx) => loop {
+                if let Some(res) = rx.borrow().clone() {
+                    return res.map(|arc| (*arc).clone()).map_err(|msg| anyhow!("{msg}"));
+                }
+                if rx.changed().await.is_err() {
+                    bail!("Coalesced thumbnail request cancelled for {abs_url}");
+                }
+            },
+        };
+        let _guard = InflightGuard {
+            map: &self.inner.thumb_inflight,
+            key: abs_url.clone(),
+            active: true,
+        };
+
+        let result = self.fetch_thumbnail_leader(&abs_url).await;
+        match result {
+            Ok(data) => {
+                let shared = Arc::new(data);
+                let _ = tx.send(Some(Ok(Arc::clone(&shared))));
+                Ok(Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone()))
+            }
+            Err(err) => {
+                let _ = tx.send(Some(Err(format!("{err:#}"))));
+                Err(err)
+            }
+        }
+    }
+
+    async fn fetch_thumbnail_leader(&self, abs_url: &str) -> Result<(u32, u32, Vec<u8>)> {
+        let cache_path = self.thumb_cache_path(abs_url);
+        let cache_path_read = cache_path.clone();
+
+        if let Ok(Some(decoded)) = tokio::task::spawn_blocking(move || {
+            let bytes = std::fs::read(&cache_path_read).ok()?;
+            Some(decode_and_downscale_image(&bytes))
+        })
+        .await
+        {
             match decoded {
                 Ok(img) => return Ok(img),
                 Err(err) => {
@@ -507,15 +901,15 @@ impl CatalogueClient {
         let bytes = {
             let _permit = self
                 .inner
-                .semaphore
+                .thumb_sem
                 .acquire()
                 .await
-                .context("Catalogue semaphore closed")?;
+                .context("Catalogue thumbnail semaphore closed")?;
 
             let resp = self
                 .inner
                 .http
-                .get(&abs_url)
+                .get(abs_url)
                 .send()
                 .await
                 .with_context(|| format!("Failed to fetch thumbnail {abs_url}"))?;
@@ -546,15 +940,14 @@ impl CatalogueClient {
             data.to_vec()
         };
 
-        let bytes_for_decode = bytes.clone();
-        let decoded =
-            tokio::task::spawn_blocking(move || decode_and_downscale_image(&bytes_for_decode))
+        // Move `bytes` directly into spawn_blocking (zero clone of 2 MB gallery PNGs).
+        let (decoded, bytes_to_cache) =
+            tokio::task::spawn_blocking(move || decode_downscale_and_prepare_cache(bytes))
                 .await
                 .context("Image decode task panicked")?
                 .with_context(|| format!("Failed to decode thumbnail image from {abs_url}"))?;
 
         if !self.inner.thumb_cache_dir.as_os_str().is_empty() {
-            let _ = tokio::fs::create_dir_all(&self.inner.thumb_cache_dir).await;
             let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let tmp_name = format!(
                 "{}.{}.{seq}.tmp",
@@ -565,11 +958,20 @@ impl CatalogueClient {
                 std::process::id()
             );
             let tmp_path = self.inner.thumb_cache_dir.join(tmp_name);
-            if let Err(err) = tokio::fs::write(&tmp_path, &bytes).await {
-                debug!("Failed to write temp thumbnail {}: {err:#}", tmp_path.display());
-            } else if let Err(err) = tokio::fs::rename(&tmp_path, &cache_path).await {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                debug!("Failed to commit thumbnail {}: {err:#}", cache_path.display());
+            let write_ok = match tokio::fs::write(&tmp_path, &bytes_to_cache).await {
+                Ok(()) => true,
+                Err(_) => {
+                    let _ = tokio::fs::create_dir_all(&self.inner.thumb_cache_dir).await;
+                    tokio::fs::write(&tmp_path, &bytes_to_cache).await.is_ok()
+                }
+            };
+            if write_ok {
+                if let Err(err) = tokio::fs::rename(&tmp_path, &cache_path).await {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    debug!("Failed to commit thumbnail {}: {err:#}", cache_path.display());
+                }
+            } else {
+                debug!("Failed to write temp thumbnail {}", tmp_path.display());
             }
         }
 
@@ -577,8 +979,26 @@ impl CatalogueClient {
     }
 
     pub async fn fetch_upstream_game_version(&self) -> Result<String> {
+        const UPSTREAM_KEY: &str = "upstream";
+        if let Some(cached) = self
+            .inner
+            .upstream_version_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(UPSTREAM_KEY)
+        {
+            return Ok(cached);
+        }
+
         let gh_err = match self.fetch_upstream_from_github().await {
-            Ok(ver) => return Ok(ver),
+            Ok(ver) => {
+                self.inner
+                    .upstream_version_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(UPSTREAM_KEY.to_string(), ver.clone());
+                return Ok(ver);
+            }
             Err(err) => {
                 debug!("GitHub latest release check failed, falling back to version.h: {err:#}");
                 err
@@ -590,17 +1010,23 @@ impl CatalogueClient {
             .await
             .with_context(|| format!("Fallback version.h fetch failed after GitHub error: {gh_err:#}"))?;
 
-        parse_upstream_version_header(&header)
-            .ok_or_else(|| anyhow!("Could not parse upstream version from version.h (GitHub error: {gh_err:#})"))
+        let ver = parse_upstream_version_header(&header)
+            .ok_or_else(|| anyhow!("Could not parse upstream version from version.h (GitHub error: {gh_err:#})"))?;
+        self.inner
+            .upstream_version_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(UPSTREAM_KEY.to_string(), ver.clone());
+        Ok(ver)
     }
 
     async fn fetch_upstream_from_github(&self) -> Result<String> {
         let _permit = self
             .inner
-            .semaphore
+            .github_sem
             .acquire()
             .await
-            .context("Catalogue semaphore closed")?;
+            .context("Catalogue GitHub semaphore closed")?;
 
         let resp = self
             .inner
@@ -669,7 +1095,7 @@ impl CatalogueClient {
                     (rid, res)
                 }
             })
-            .buffer_unordered(MAX_META_CONCURRENCY)
+            .buffer_unordered(MAX_HTML_CONCURRENCY)
             .collect::<Vec<_>>()
             .await;
 
@@ -762,10 +1188,10 @@ impl CatalogueClient {
     async fn get_text_with_url(&self, url: &str) -> Result<(Url, String)> {
         let _permit = self
             .inner
-            .semaphore
+            .html_sem
             .acquire()
             .await
-            .context("Catalogue semaphore closed")?;
+            .context("Catalogue HTML semaphore closed")?;
 
         let resp = self
             .inner
@@ -929,19 +1355,69 @@ fn is_catalogue_host(raw_url: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn base_url() -> &'static Url {
+    static BASE: OnceLock<Url> = OnceLock::new();
+    BASE.get_or_init(|| Url::parse(CATALOGUE_BASE_URL).expect("valid CATALOGUE_BASE_URL"))
+}
+
+fn is_default_library_query(query: &CatalogueQuery, page: u32) -> bool {
+    page == 1
+        && query.keywords.trim().is_empty()
+        && query.category_id.is_none()
+        && query.sort == SortOrder::Popular
+        && !query.featured_only
+        && query.creator.as_deref().is_none_or(|c| c.trim().is_empty())
+}
+
+fn has_canonical_slug(url: &str) -> bool {
+    extract_mod_slug_and_id(url).is_some_and(|(slug, _)| !slug.is_empty())
+}
+
+fn read_swr_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn spawn_persist_swr_json<T: Serialize + Send + 'static>(
+    dir: PathBuf,
+    filename: &'static str,
+    value: T,
+) {
+    tokio::spawn(async move {
+        let Ok(bytes) = tokio::task::spawn_blocking(move || serde_json::to_vec(&value)).await else {
+            return;
+        };
+        let Ok(bytes) = bytes else {
+            return;
+        };
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!("{filename}.{}.{seq}.tmp", std::process::id()));
+        let final_path = dir.join(filename);
+        let write_ok = match tokio::fs::write(&tmp_path, &bytes).await {
+            Ok(()) => true,
+            Err(_) => {
+                let _ = tokio::fs::create_dir_all(&dir).await;
+                tokio::fs::write(&tmp_path, &bytes).await.is_ok()
+            }
+        };
+        if write_ok {
+            if let Err(err) = tokio::fs::rename(&tmp_path, &final_path).await {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                debug!("Failed to persist SWR cache {}: {err:#}", final_path.display());
+            }
+        }
+    });
+}
+
 fn absolutize_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.starts_with("data:") {
         return None;
     }
-    if let Ok(parsed) = Url::parse(trimmed) {
-        if matches!(parsed.scheme(), "http" | "https") {
-            return Some(parsed.to_string());
-        }
-        return None;
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Url::parse(trimmed).ok().map(|u| u.to_string());
     }
-    let base = Url::parse(CATALOGUE_BASE_URL).ok()?;
-    base.join(trimmed).ok().map(|u| u.to_string())
+    base_url().join(trimmed).ok().map(|u| u.to_string())
 }
 
 fn ensure_trailing_slash(url: &str) -> String {
@@ -959,12 +1435,15 @@ fn short_hash(s: &str) -> String {
 }
 
 fn extract_mod_slug_and_id(href: &str) -> Option<(String, u32)> {
-    let path = if let Ok(url) = Url::parse(href) {
-        url.path().to_string()
-    } else if let Ok(base) = Url::parse(CATALOGUE_BASE_URL) {
-        base.join(href).ok()?.path().to_string()
+    let path_owned;
+    let path = if href.starts_with('/') {
+        href.split(['?', '#']).next().unwrap_or(href)
+    } else if href.starts_with("http://") || href.starts_with("https://") {
+        path_owned = Url::parse(href).ok()?.path().to_string();
+        path_owned.as_str()
     } else {
-        return None;
+        path_owned = base_url().join(href).ok()?.path().to_string();
+        path_owned.as_str()
     };
 
     let rest = path.strip_prefix("/mods/")?;
@@ -1031,18 +1510,30 @@ fn parse_rating_count(text: &str) -> Option<u32> {
     parse_comma_int(text).and_then(|v| u32::try_from(v).ok())
 }
 
+struct PageNavSelectors {
+    nav: Selector,
+    jump: Selector,
+}
+
+fn page_nav_selectors() -> &'static PageNavSelectors {
+    static SEL: OnceLock<PageNavSelectors> = OnceLock::new();
+    SEL.get_or_init(|| PageNavSelectors {
+        nav: Selector::parse(".pageNav-main .pageNav-page a").unwrap(),
+        jump: Selector::parse("input.js-pageJumpPage[max]").unwrap(),
+    })
+}
+
 fn parse_total_pages(doc: &Html) -> u32 {
-    let nav_sel = Selector::parse(".pageNav-main .pageNav-page a").unwrap();
-    let jump_sel = Selector::parse("input.js-pageJumpPage[max]").unwrap();
+    let sel = page_nav_selectors();
 
     let mut max_page = 1u32;
-    for el in doc.select(&nav_sel) {
+    for el in doc.select(&sel.nav) {
         let text = el.text().collect::<String>();
         if let Ok(n) = text.trim().parse::<u32>() {
             max_page = max_page.max(n);
         }
     }
-    for el in doc.select(&jump_sel) {
+    for el in doc.select(&sel.jump) {
         if let Some(m) = el.value().attr("max").and_then(|v| v.trim().parse::<u32>().ok()) {
             max_page = max_page.max(m);
         }
@@ -1050,30 +1541,53 @@ fn parse_total_pages(doc: &Html) -> u32 {
     max_page
 }
 
+struct ListingSelectors {
+    card: Selector,
+    title: Selector,
+    title_fallback: Selector,
+    version: Selector,
+    author: Selector,
+    tagline: Selector,
+    cat: Selector,
+    created: Selector,
+    updated: Selector,
+    any_time: Selector,
+    downloads: Selector,
+    rating: Selector,
+    rating_count: Selector,
+    icon: Selector,
+}
+
+fn listing_selectors() -> &'static ListingSelectors {
+    static SEL: OnceLock<ListingSelectors> = OnceLock::new();
+    SEL.get_or_init(|| ListingSelectors {
+        card: Selector::parse("div.structItem.structItem--resource").unwrap(),
+        title: Selector::parse("div.structItem-title a[data-tp-primary=\"on\"]").unwrap(),
+        title_fallback: Selector::parse("div.structItem-title a[href*=\"/mods/\"]").unwrap(),
+        version: Selector::parse("div.structItem-title span.u-muted").unwrap(),
+        author: Selector::parse("a.username").unwrap(),
+        tagline: Selector::parse("div.structItem-resourceTagLine").unwrap(),
+        cat: Selector::parse("a[href*=\"/mods/categories/\"]").unwrap(),
+        created: Selector::parse("li.structItem-startDate time.u-dt").unwrap(),
+        updated: Selector::parse(".structItem-metaItem--lastUpdate time.u-dt").unwrap(),
+        any_time: Selector::parse("time.u-dt").unwrap(),
+        downloads: Selector::parse(".structItem-metaItem--downloads dd").unwrap(),
+        rating: Selector::parse("span.ratingStars").unwrap(),
+        rating_count: Selector::parse("span.ratingStarsRow-text").unwrap(),
+        icon: Selector::parse(".structItem-iconContainer img").unwrap(),
+    })
+}
+
 fn parse_listing_page(html: &str, page: u32, featured_page: bool) -> CataloguePage {
     let doc = Html::parse_document(html);
-    let card_sel = Selector::parse("div.structItem.structItem--resource").unwrap();
-    let title_sel = Selector::parse("div.structItem-title a[data-tp-primary=\"on\"]").unwrap();
-    let title_fallback_sel = Selector::parse("div.structItem-title a[href*=\"/mods/\"]").unwrap();
-    let version_sel = Selector::parse("div.structItem-title span.u-muted").unwrap();
-    let author_sel = Selector::parse("a.username").unwrap();
-    let tagline_sel = Selector::parse("div.structItem-resourceTagLine").unwrap();
-    let cat_sel = Selector::parse("a[href*=\"/mods/categories/\"]").unwrap();
-    let created_sel = Selector::parse("li.structItem-startDate time.u-dt").unwrap();
-    let updated_sel =
-        Selector::parse(".structItem-metaItem--lastUpdate time.u-dt").unwrap();
-    let any_time_sel = Selector::parse("time.u-dt").unwrap();
-    let downloads_sel = Selector::parse(".structItem-metaItem--downloads dd").unwrap();
-    let rating_sel = Selector::parse("span.ratingStars").unwrap();
-    let rating_count_sel = Selector::parse("span.ratingStarsRow-text").unwrap();
-    let icon_sel = Selector::parse(".structItem-iconContainer img").unwrap();
+    let sel = listing_selectors();
 
     let mut items = Vec::new();
-    for card in doc.select(&card_sel) {
+    for card in doc.select(&sel.card) {
         let title_link = card
-            .select(&title_sel)
+            .select(&sel.title)
             .next()
-            .or_else(|| card.select(&title_fallback_sel).next());
+            .or_else(|| card.select(&sel.title_fallback).next());
 
         let Some(link) = title_link else {
             continue;
@@ -1092,12 +1606,12 @@ fn parse_listing_page(html: &str, page: u32, featured_page: bool) -> CataloguePa
 
         let title = normalize_inline_ws(&link.text().collect::<String>());
         let version = card
-            .select(&version_sel)
+            .select(&sel.version)
             .next()
             .map(|el| normalize_inline_ws(&el.text().collect::<String>()))
             .filter(|s| !s.is_empty());
 
-        let author_el = card.select(&author_sel).next();
+        let author_el = card.select(&sel.author).next();
         let author = card
             .value()
             .attr("data-author")
@@ -1120,13 +1634,13 @@ fn parse_listing_page(html: &str, page: u32, featured_page: bool) -> CataloguePa
         });
 
         let tagline = card
-            .select(&tagline_sel)
+            .select(&sel.tagline)
             .next()
             .map(|el| normalize_inline_ws(&el.text().collect::<String>()))
             .unwrap_or_default();
 
         let (category_id, category_name_val) = card
-            .select(&cat_sel)
+            .select(&sel.cat)
             .next()
             .map(|el| {
                 let cid = el.value().attr("href").and_then(extract_category_id_from_href);
@@ -1141,33 +1655,33 @@ fn parse_listing_page(html: &str, page: u32, featured_page: bool) -> CataloguePa
             .unwrap_or((None, None));
 
         let created_ts = card
-            .select(&created_sel)
+            .select(&sel.created)
             .next()
-            .or_else(|| card.select(&any_time_sel).next())
+            .or_else(|| card.select(&sel.any_time).next())
             .and_then(|el| el.value().attr("data-timestamp")?.parse::<i64>().ok());
 
         let updated_ts = card
-            .select(&updated_sel)
+            .select(&sel.updated)
             .next()
             .and_then(|el| el.value().attr("data-timestamp")?.parse::<i64>().ok())
             .or(created_ts);
 
         let downloads = card
-            .select(&downloads_sel)
+            .select(&sel.downloads)
             .next()
             .and_then(|el| parse_comma_int(&el.text().collect::<String>()));
 
         let rating_count = card
-            .select(&rating_count_sel)
+            .select(&sel.rating_count)
             .next()
             .and_then(|el| parse_rating_count(&el.text().collect::<String>()));
 
-        let rating = card.select(&rating_sel).next().and_then(|el| {
+        let rating = card.select(&sel.rating).next().and_then(|el| {
             parse_rating_stars(el.value().attr("title"), rating_count)
         });
 
         let icon_url = card
-            .select(&icon_sel)
+            .select(&sel.icon)
             .find_map(|img| {
                 let src = img.value().attr("src")?;
                 if src.contains("/data/resource_icons/") {
@@ -1177,7 +1691,7 @@ fn parse_listing_page(html: &str, page: u32, featured_page: bool) -> CataloguePa
                 }
             })
             .or_else(|| {
-                card.select(&icon_sel)
+                card.select(&sel.icon)
                     .next()
                     .and_then(|img| img.value().attr("src"))
                     .filter(|src| !src.contains("/data/avatars/"))
@@ -1216,22 +1730,39 @@ fn parse_listing_page(html: &str, page: u32, featured_page: bool) -> CataloguePa
     }
 }
 
+struct SearchSelectors {
+    row: Selector,
+    title: Selector,
+    version: Selector,
+    snippet: Selector,
+    author: Selector,
+    time: Selector,
+    cat: Selector,
+    figure_img: Selector,
+}
+
+fn search_selectors() -> &'static SearchSelectors {
+    static SEL: OnceLock<SearchSelectors> = OnceLock::new();
+    SEL.get_or_init(|| SearchSelectors {
+        row: Selector::parse(".contentRow-main").unwrap(),
+        title: Selector::parse("h3.contentRow-title a").unwrap(),
+        version: Selector::parse("h3.contentRow-title span.u-muted").unwrap(),
+        snippet: Selector::parse(".contentRow-snippet").unwrap(),
+        author: Selector::parse("a.username, span.username").unwrap(),
+        time: Selector::parse("time.u-dt").unwrap(),
+        cat: Selector::parse("a[href*=\"/mods/categories/\"]").unwrap(),
+        figure_img: Selector::parse(".contentRow-figure img").unwrap(),
+    })
+}
+
 fn parse_search_page(html: &str, page: u32) -> CataloguePage {
     let doc = Html::parse_document(html);
-    let row_sel = Selector::parse(".contentRow-main").unwrap();
-    let title_sel = Selector::parse("h3.contentRow-title a").unwrap();
-    let version_sel = Selector::parse("h3.contentRow-title span.u-muted").unwrap();
-    let snippet_sel = Selector::parse(".contentRow-snippet").unwrap();
-    let author_sel = Selector::parse("a.username, span.username").unwrap();
-    let time_sel = Selector::parse("time.u-dt").unwrap();
-    let cat_sel = Selector::parse("a[href*=\"/mods/categories/\"]").unwrap();
-
-    let figure_img_sel = Selector::parse(".contentRow-figure img").unwrap();
+    let sel = search_selectors();
     let mut seen_ids = HashSet::new();
     let mut items = Vec::new();
 
-    for row in doc.select(&row_sel) {
-        let Some(link) = row.select(&title_sel).next() else {
+    for row in doc.select(&sel.row) {
+        let Some(link) = row.select(&sel.title).next() else {
             continue;
         };
         let Some(href) = link.value().attr("href") else {
@@ -1248,32 +1779,26 @@ fn parse_search_page(html: &str, page: u32) -> CataloguePage {
             .unwrap_or_else(|| format!("{CATALOGUE_BASE_URL}/mods/{slug}.{id}/"));
         let title = normalize_inline_ws(&link.text().collect::<String>());
         let version = row
-            .select(&version_sel)
+            .select(&sel.version)
             .next()
             .map(|el| normalize_inline_ws(&el.text().collect::<String>()))
             .filter(|s| !s.is_empty());
 
         let tagline = row
-            .select(&snippet_sel)
+            .select(&sel.snippet)
             .next()
             .map(|el| normalize_inline_ws(&el.text().collect::<String>()))
             .unwrap_or_default();
 
-        let author_el = row.select(&author_sel).next();
+        let author_el = row.select(&sel.author).next();
         let author = author_el
             .as_ref()
             .map(|el| normalize_inline_ws(&el.text().collect::<String>()))
             .filter(|s| !s.is_empty())
             .or_else(|| {
                 row.ancestors()
-                    .find_map(ElementRef::wrap)
-                    .and_then(|parent| {
-                        // Look at enclosing <li data-author="...">
-                        row.ancestors()
-                            .filter_map(ElementRef::wrap)
-                            .find_map(|a| a.value().attr("data-author").map(str::to_string))
-                            .or_else(|| parent.value().attr("data-author").map(str::to_string))
-                    })
+                    .filter_map(ElementRef::wrap)
+                    .find_map(|a| a.value().attr("data-author").map(str::to_string))
             })
             .unwrap_or_else(|| "Unknown".to_string());
 
@@ -1285,12 +1810,12 @@ fn parse_search_page(html: &str, page: u32) -> CataloguePage {
         });
 
         let ts = row
-            .select(&time_sel)
+            .select(&sel.time)
             .next()
             .and_then(|el| el.value().attr("data-timestamp")?.parse::<i64>().ok());
 
         let (category_id, category_name_val) = row
-            .select(&cat_sel)
+            .select(&sel.cat)
             .next()
             .map(|el| {
                 let cid = el.value().attr("href").and_then(extract_category_id_from_href);
@@ -1310,7 +1835,7 @@ fn parse_search_page(html: &str, page: u32) -> CataloguePage {
             .parent()
             .and_then(ElementRef::wrap)
             .and_then(|container| {
-                container.select(&figure_img_sel).find_map(|img| {
+                container.select(&sel.figure_img).find_map(|img| {
                     let src = img.value().attr("src")?;
                     if src.contains("/data/resource_icons/") {
                         absolutize_url(src)
@@ -1387,8 +1912,62 @@ fn sort_search_items(items: &mut [ModSummary], sort: SortOrder) {
     }
 }
 
+struct DetailSelectors {
+    h1: Selector,
+    muted: Selector,
+    header_icon: Selector,
+    label: Selector,
+    pair: Selector,
+    dt: Selector,
+    dd: Selector,
+    time: Selector,
+    desc_author: Selector,
+    desc_time: Selector,
+    rating_group: Selector,
+    rating_stars: Selector,
+    rating_text: Selector,
+    breadcrumb: Selector,
+    tag: Selector,
+    dl_btn: Selector,
+    body: Selector,
+    img: Selector,
+    link: Selector,
+}
+
+fn detail_selectors() -> &'static DetailSelectors {
+    static SEL: OnceLock<DetailSelectors> = OnceLock::new();
+    SEL.get_or_init(|| DetailSelectors {
+        h1: Selector::parse("h1.p-title-value").unwrap(),
+        muted: Selector::parse("span.u-muted").unwrap(),
+        header_icon: Selector::parse(".p-body-header img, .resourceBody-main img").unwrap(),
+        label: Selector::parse("span.label.label--accent").unwrap(),
+        pair: Selector::parse(".resourceSidebarGroup dl.pairs").unwrap(),
+        dt: Selector::parse("dt").unwrap(),
+        dd: Selector::parse("dd").unwrap(),
+        time: Selector::parse("time.u-dt").unwrap(),
+        desc_author: Selector::parse(
+            ".p-description a.username, .p-description span.username, .resourceSidebarGroup .username",
+        )
+        .unwrap(),
+        desc_time: Selector::parse(".p-description time.u-dt").unwrap(),
+        rating_group: Selector::parse(".resourceSidebarGroup--rating").unwrap(),
+        rating_stars: Selector::parse("span.ratingStars").unwrap(),
+        rating_text: Selector::parse("span.ratingStarsRow-text").unwrap(),
+        breadcrumb: Selector::parse("ul.p-breadcrumbs a[href*=\"/mods/categories/\"]").unwrap(),
+        tag: Selector::parse("span.js-tagList a.tagItem, a.tagItem").unwrap(),
+        dl_btn: Selector::parse(
+            ".p-title-pageAction a.button--icon--download, .p-title-pageAction a.button--icon--redirect, a.button--icon--download, a.button--icon--redirect",
+        )
+        .unwrap(),
+        body: Selector::parse(".resourceBody-main .bbWrapper").unwrap(),
+        img: Selector::parse("img").unwrap(),
+        link: Selector::parse("a[href]").unwrap(),
+    })
+}
+
 fn parse_detail_page(html: &str, resource_id: u32, page_url: &str) -> Result<ModDetail> {
     let doc = Html::parse_document(html);
+    let sel = detail_selectors();
 
     let (slug, id) = extract_mod_slug_and_id(page_url).unwrap_or((String::new(), resource_id));
     let canonical_url = if slug.is_empty() {
@@ -1397,11 +1976,9 @@ fn parse_detail_page(html: &str, resource_id: u32, page_url: &str) -> Result<Mod
         format!("{CATALOGUE_BASE_URL}/mods/{slug}.{id}/")
     };
 
-    let h1_sel = Selector::parse("h1.p-title-value").unwrap();
-    let muted_sel = Selector::parse("span.u-muted").unwrap();
-    let (title, version) = if let Some(h1) = doc.select(&h1_sel).next() {
+    let (title, version) = if let Some(h1) = doc.select(&sel.h1).next() {
         let ver = h1
-            .select(&muted_sel)
+            .select(&sel.muted)
             .next()
             .map(|el| normalize_inline_ws(&el.text().collect::<String>()))
             .filter(|s| !s.is_empty());
@@ -1426,10 +2003,7 @@ fn parse_detail_page(html: &str, resource_id: u32, page_url: &str) -> Result<Mod
         (format!("Mod #{id}"), None)
     };
 
-    // Icon in header.
-    let header_icon_sel =
-        Selector::parse(".p-body-header img, .resourceBody-main img").unwrap();
-    let icon_url = doc.select(&header_icon_sel).find_map(|img| {
+    let icon_url = doc.select(&sel.header_icon).find_map(|img| {
         let src = img.value().attr("src")?;
         if src.contains("/data/resource_icons/") {
             absolutize_url(src)
@@ -1438,17 +2012,9 @@ fn parse_detail_page(html: &str, resource_id: u32, page_url: &str) -> Result<Mod
         }
     });
 
-    // Featured badge.
-    let label_sel = Selector::parse("span.label.label--accent").unwrap();
     let featured = doc
-        .select(&label_sel)
+        .select(&sel.label)
         .any(|el| el.text().collect::<String>().to_ascii_lowercase().contains("featured"));
-
-    // Sidebar key/value metadata.
-    let pair_sel = Selector::parse(".resourceSidebarGroup dl.pairs").unwrap();
-    let dt_sel = Selector::parse("dt").unwrap();
-    let dd_sel = Selector::parse("dd").unwrap();
-    let time_sel = Selector::parse("time.u-dt").unwrap();
 
     let mut author: Option<String> = None;
     let mut downloads: Option<u64> = None;
@@ -1456,11 +2022,11 @@ fn parse_detail_page(html: &str, resource_id: u32, page_url: &str) -> Result<Mod
     let mut created_ts: Option<i64> = None;
     let mut updated_ts: Option<i64> = None;
 
-    for pair in doc.select(&pair_sel) {
-        let Some(dt) = pair.select(&dt_sel).next() else {
+    for pair in doc.select(&sel.pair) {
+        let Some(dt) = pair.select(&sel.dt).next() else {
             continue;
         };
-        let Some(dd) = pair.select(&dd_sel).next() else {
+        let Some(dd) = pair.select(&sel.dd).next() else {
             continue;
         };
         let label = normalize_inline_ws(&dt.text().collect::<String>()).to_ascii_lowercase();
@@ -1471,13 +2037,13 @@ fn parse_detail_page(html: &str, resource_id: u32, page_url: &str) -> Result<Mod
             "views" => views = parse_comma_int(&val_text),
             "first release" => {
                 created_ts = dd
-                    .select(&time_sel)
+                    .select(&sel.time)
                     .next()
                     .and_then(|t| t.value().attr("data-timestamp")?.parse::<i64>().ok());
             }
             "last update" => {
                 updated_ts = dd
-                    .select(&time_sel)
+                    .select(&sel.time)
                     .next()
                     .and_then(|t| t.value().attr("data-timestamp")?.parse::<i64>().ok());
             }
@@ -1485,10 +2051,7 @@ fn parse_detail_page(html: &str, resource_id: u32, page_url: &str) -> Result<Mod
         }
     }
 
-    let desc_author_sel =
-        Selector::parse(".p-description a.username, .p-description span.username, .resourceSidebarGroup .username")
-            .unwrap();
-    let author_el = doc.select(&desc_author_sel).next();
+    let author_el = doc.select(&sel.desc_author).next();
     let author = author
         .or_else(|| {
             author_el
@@ -1506,9 +2069,8 @@ fn parse_detail_page(html: &str, resource_id: u32, page_url: &str) -> Result<Mod
     });
 
     if created_ts.is_none() {
-        let p_desc_time = Selector::parse(".p-description time.u-dt").unwrap();
         created_ts = doc
-            .select(&p_desc_time)
+            .select(&sel.desc_time)
             .next()
             .and_then(|t| t.value().attr("data-timestamp")?.parse::<i64>().ok());
     }
@@ -1516,30 +2078,24 @@ fn parse_detail_page(html: &str, resource_id: u32, page_url: &str) -> Result<Mod
         updated_ts = created_ts;
     }
 
-    // Ratings from sidebar.
-    let rating_group_sel = Selector::parse(".resourceSidebarGroup--rating").unwrap();
-    let rating_stars_sel = Selector::parse("span.ratingStars").unwrap();
-    let rating_text_sel = Selector::parse("span.ratingStarsRow-text").unwrap();
     let (rating, rating_count) = doc
-        .select(&rating_group_sel)
+        .select(&sel.rating_group)
         .next()
         .map(|grp| {
             let cnt = grp
-                .select(&rating_text_sel)
+                .select(&sel.rating_text)
                 .next()
                 .and_then(|el| parse_rating_count(&el.text().collect::<String>()));
             let stars = grp
-                .select(&rating_stars_sel)
+                .select(&sel.rating_stars)
                 .next()
                 .and_then(|el| parse_rating_stars(el.value().attr("title"), cnt));
             (stars, cnt)
         })
         .unwrap_or((None, None));
 
-    // Category from deepest breadcrumb link.
-    let bc_sel = Selector::parse("ul.p-breadcrumbs a[href*=\"/mods/categories/\"]").unwrap();
     let (category_id, category_name_val) = doc
-        .select(&bc_sel)
+        .select(&sel.breadcrumb)
         .next_back()
         .map(|el| {
             let cid = el.value().attr("href").and_then(extract_category_id_from_href);
@@ -1553,26 +2109,19 @@ fn parse_detail_page(html: &str, resource_id: u32, page_url: &str) -> Result<Mod
         })
         .unwrap_or((None, None));
 
-    // Tags.
-    let tag_sel = Selector::parse("span.js-tagList a.tagItem, a.tagItem").unwrap();
     let mut seen_tags = HashSet::new();
     let mut tags = Vec::new();
-    for el in doc.select(&tag_sel) {
+    for el in doc.select(&sel.tag) {
         let t = normalize_inline_ws(&el.text().collect::<String>());
         if !t.is_empty() && seen_tags.insert(t.to_ascii_lowercase()) {
             tags.push(t);
         }
     }
 
-    // Download button classification.
-    let dl_btn_sel = Selector::parse(
-        ".p-title-pageAction a.button--icon--download, .p-title-pageAction a.button--icon--redirect, a.button--icon--download, a.button--icon--redirect",
-    )
-    .unwrap();
     let mut download_mode = DownloadModeHint::Unknown;
     let mut external_url: Option<String> = None;
 
-    if let Some(btn) = doc.select(&dl_btn_sel).next() {
+    if let Some(btn) = doc.select(&sel.dl_btn).next() {
         let cls = btn.value().attr("class").unwrap_or("");
         let is_overlay = btn.value().attr("data-xf-click") == Some("overlay");
         let href = btn.value().attr("href").and_then(absolutize_url);
@@ -1596,10 +2145,8 @@ fn parse_detail_page(html: &str, resource_id: u32, page_url: &str) -> Result<Mod
         }
     }
 
-    // Description HTML, plain text, gallery URLs, and dependencies.
-    let body_sel = Selector::parse(".resourceBody-main .bbWrapper").unwrap();
     let (description_html, description_text, gallery_urls, dependencies) =
-        if let Some(body) = doc.select(&body_sel).next() {
+        if let Some(body) = doc.select(&sel.body).next() {
             let desc_html = body.inner_html();
             let desc_text = html_element_to_plain_text(body);
             let gallery = extract_gallery_urls(body);
@@ -1658,12 +2205,11 @@ fn parse_detail_page(html: &str, resource_id: u32, page_url: &str) -> Result<Mod
 }
 
 fn extract_gallery_urls(body: ElementRef<'_>) -> Vec<String> {
-    let img_sel = Selector::parse("img").unwrap();
     let mut attachments = Vec::new();
     let mut others = Vec::new();
     let mut seen = HashSet::new();
 
-    for img in body.select(&img_sel) {
+    for img in body.select(&detail_selectors().img) {
         // Skip <noscript> duplicates only if already seen (handled by `seen`).
         let cls = img.value().attr("class").unwrap_or("").to_ascii_lowercase();
         if cls.contains("smilie") || cls.contains("emoji") || cls.contains("avatar") {
@@ -1763,8 +2309,7 @@ fn extract_dependencies(
     let mut deps = extract_category_dependencies(mod_id, category_id);
     let mut seen: HashSet<u32> = deps.iter().map(|d| d.resource_id).collect();
 
-    let link_sel = Selector::parse("a[href]").unwrap();
-    for link in body.select(&link_sel) {
+    for link in body.select(&detail_selectors().link) {
         let Some(href) = link.value().attr("href") else {
             continue;
         };
@@ -1883,20 +2428,34 @@ fn surrounding_text_mentions_dependency(link: ElementRef<'_>) -> bool {
     DEP_KEYWORDS.iter().any(|kw| combined.contains(kw))
 }
 
+struct HistorySelectors {
+    row: Selector,
+    cell: Selector,
+    time: Selector,
+    link: Selector,
+}
+
+fn history_selectors() -> &'static HistorySelectors {
+    static SEL: OnceLock<HistorySelectors> = OnceLock::new();
+    SEL.get_or_init(|| HistorySelectors {
+        row: Selector::parse("tr.dataList-row").unwrap(),
+        cell: Selector::parse("td.dataList-cell").unwrap(),
+        time: Selector::parse("time.u-dt").unwrap(),
+        link: Selector::parse("a[href]").unwrap(),
+    })
+}
+
 fn parse_history_page(html: &str) -> Vec<ModVersionEntry> {
     let doc = Html::parse_document(html);
-    let row_sel = Selector::parse("tr.dataList-row").unwrap();
-    let cell_sel = Selector::parse("td.dataList-cell").unwrap();
-    let time_sel = Selector::parse("time.u-dt").unwrap();
-    let link_sel = Selector::parse("a[href]").unwrap();
+    let sel = history_selectors();
 
     let mut entries = Vec::new();
-    for row in doc.select(&row_sel) {
+    for row in doc.select(&sel.row) {
         let cls = row.value().attr("class").unwrap_or("");
         if cls.contains("dataList-row--header") {
             continue;
         }
-        let cells: Vec<_> = row.select(&cell_sel).collect();
+        let cells: Vec<_> = row.select(&sel.cell).collect();
         if cells.is_empty() {
             continue;
         }
@@ -1905,7 +2464,7 @@ fn parse_history_page(html: &str) -> Vec<ModVersionEntry> {
             continue;
         }
         let released_ts = cells.get(1).and_then(|c| {
-            c.select(&time_sel)
+            c.select(&sel.time)
                 .next()
                 .and_then(|t| t.value().attr("data-timestamp")?.parse::<i64>().ok())
         });
@@ -1914,7 +2473,7 @@ fn parse_history_page(html: &str) -> Vec<ModVersionEntry> {
             .and_then(|c| parse_comma_int(&c.text().collect::<String>()));
         let download_url = cells
             .last()
-            .and_then(|c| c.select(&link_sel).next())
+            .and_then(|c| c.select(&sel.link).next())
             .and_then(|a| a.value().attr("href"))
             .and_then(absolutize_url);
 
@@ -1929,19 +2488,33 @@ fn parse_history_page(html: &str) -> Vec<ModVersionEntry> {
     entries
 }
 
+struct OverlaySelectors {
+    row: Selector,
+    title: Selector,
+    minor: Selector,
+    link: Selector,
+}
+
+fn overlay_selectors() -> &'static OverlaySelectors {
+    static SEL: OnceLock<OverlaySelectors> = OnceLock::new();
+    SEL.get_or_init(|| OverlaySelectors {
+        row: Selector::parse(".contentRow-main").unwrap(),
+        title: Selector::parse("h3.contentRow-title").unwrap(),
+        minor: Selector::parse(".contentRow-minor").unwrap(),
+        link: Selector::parse("a[href*=\"download\"]").unwrap(),
+    })
+}
+
 fn parse_download_overlay(html: &str, base_url: &str) -> Vec<DownloadOption> {
     let doc = Html::parse_document(html);
-    let row_sel = Selector::parse(".contentRow-main").unwrap();
-    let title_sel = Selector::parse("h3.contentRow-title").unwrap();
-    let minor_sel = Selector::parse(".contentRow-minor").unwrap();
-    let link_sel = Selector::parse("a[href*=\"download\"]").unwrap();
+    let sel = overlay_selectors();
     let base = Url::parse(base_url).ok();
 
     let mut options = Vec::new();
     let mut seen_urls = HashSet::new();
 
-    for row in doc.select(&row_sel) {
-        let Some(link) = row.select(&link_sel).next() else {
+    for row in doc.select(&sel.row) {
+        let Some(link) = row.select(&sel.link).next() else {
             continue;
         };
         let Some(raw_href) = link.value().attr("href") else {
@@ -1963,7 +2536,7 @@ fn parse_download_overlay(html: &str, base_url: &str) -> Vec<DownloadOption> {
         }
 
         let filename = row
-            .select(&title_sel)
+            .select(&sel.title)
             .next()
             .map(|el| normalize_inline_ws(&el.text().collect::<String>()))
             .filter(|s| !s.is_empty())
@@ -1971,7 +2544,7 @@ fn parse_download_overlay(html: &str, base_url: &str) -> Vec<DownloadOption> {
             .unwrap_or_else(|| "mod.zip".to_string());
 
         let size_bytes = row
-            .select(&minor_sel)
+            .select(&sel.minor)
             .next()
             .and_then(|el| parse_human_size(&el.text().collect::<String>()));
 
@@ -2198,8 +2771,10 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 fn parse_human_size(raw: &str) -> Option<u64> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE
+        .get_or_init(|| Regex::new(r"([0-9]+(?:\.[0-9]+)?)\s*(B|KB|KIB|MB|MIB|GB|GIB)").unwrap());
     let trimmed = raw.trim().to_ascii_uppercase();
-    let re = Regex::new(r"([0-9]+(?:\.[0-9]+)?)\s*(B|KB|KIB|MB|MIB|GB|GIB)").ok()?;
     let caps = re.captures(&trimmed)?;
     let num = caps.get(1)?.as_str().parse::<f64>().ok()?;
     let unit = caps.get(2)?.as_str();
@@ -2213,23 +2788,91 @@ fn parse_human_size(raw: &str) -> Option<u64> {
     Some((num * mult).round() as u64)
 }
 
-fn decode_and_downscale_image(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+fn decode_and_downscale_image(bytes: &[u8]) -> Result<ThumbData> {
     let format = image::guess_format(bytes).context("Unrecognized image magic bytes")?;
     let mut img = image::load_from_memory_with_format(bytes, format)
         .with_context(|| format!("Failed to decode {format:?} image"))?;
     if img.width().max(img.height()) > MAX_THUMBNAIL_DIM {
-        img = img.resize(MAX_THUMBNAIL_DIM, MAX_THUMBNAIL_DIM, FilterType::CatmullRom);
+        img = img.resize(MAX_THUMBNAIL_DIM, MAX_THUMBNAIL_DIM, FilterType::Triangle);
     }
     let rgba = img.to_rgba8();
     Ok((rgba.width(), rgba.height(), rgba.into_raw()))
 }
 
+fn encode_downscaled_cache_bytes(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    let (pixels, _) = rgba.as_chunks::<4>();
+    let has_alpha = pixels.iter().any(|p| p[3] < 255);
+    let mut buf = Vec::new();
+    if has_alpha {
+        let encoder =
+            PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, PngFilterType::Sub);
+        encoder
+            .write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
+            .ok()?;
+    } else {
+        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+        for px in pixels {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        let mut encoder = JpegEncoder::new_with_quality(&mut buf, 88);
+        encoder
+            .encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
+            .ok()?;
+    }
+    Some(buf)
+}
+
+fn decode_downscale_and_prepare_cache(bytes: Vec<u8>) -> Result<(ThumbData, Vec<u8>)> {
+    let format = image::guess_format(&bytes).context("Unrecognized image magic bytes")?;
+    let img = image::load_from_memory_with_format(&bytes, format)
+        .with_context(|| format!("Failed to decode {format:?} image"))?;
+    let was_downscaled = img.width().max(img.height()) > MAX_THUMBNAIL_DIM;
+    let img = if was_downscaled {
+        img.resize(MAX_THUMBNAIL_DIM, MAX_THUMBNAIL_DIM, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    let (w, h) = (rgba.width(), rgba.height());
+    let raw = rgba.into_raw();
+
+    // Persist the compact downscaled image when the original exceeded 640px so future restarts
+    // decode a small thumbnail instead of a 2 MB PNG attachment.
+    let cache_bytes = if was_downscaled {
+        encode_downscaled_cache_bytes(w, h, &raw)
+            .filter(|enc| enc.len() < bytes.len())
+            .unwrap_or(bytes)
+    } else {
+        bytes
+    };
+    Ok(((w, h, raw), cache_bytes))
+}
+
+struct UpstreamVersionRegexes {
+    str_def: Regex,
+    num_def: Regex,
+    major: Regex,
+    minor: Regex,
+    patch: Regex,
+}
+
+fn upstream_version_regexes() -> &'static UpstreamVersionRegexes {
+    static RE: OnceLock<UpstreamVersionRegexes> = OnceLock::new();
+    RE.get_or_init(|| UpstreamVersionRegexes {
+        str_def: Regex::new(
+            r#"#\s*define\s+(?:SM64COOPDX_VERSION|VERSION_TEXT|VERSION_NUMBER|COOP_VERSION)\s+"([^"]+)""#,
+        )
+        .unwrap(),
+        num_def: Regex::new(r#"#\s*define\s+VERSION_NUMBER\s+([0-9]+(?:\.[0-9]+)+)"#).unwrap(),
+        major: Regex::new(r#"#\s*define\s+MAJOR_VERSION\s+([0-9]+)"#).unwrap(),
+        minor: Regex::new(r#"#\s*define\s+MINOR_VERSION\s+([0-9]+)"#).unwrap(),
+        patch: Regex::new(r#"#\s*define\s+PATCH_VERSION\s+([0-9]+)"#).unwrap(),
+    })
+}
+
 fn parse_upstream_version_header(header: &str) -> Option<String> {
-    let str_re = Regex::new(
-        r#"#\s*define\s+(?:SM64COOPDX_VERSION|VERSION_TEXT|VERSION_NUMBER|COOP_VERSION)\s+"([^"]+)""#,
-    )
-    .ok()?;
-    if let Some(caps) = str_re.captures(header) {
+    let re = upstream_version_regexes();
+    if let Some(caps) = re.str_def.captures(header) {
         let v = caps.get(1)?.as_str().trim();
         if !v.is_empty() {
             return Some(if v.starts_with('v') || v.starts_with('V') {
@@ -2240,18 +2883,14 @@ fn parse_upstream_version_header(header: &str) -> Option<String> {
         }
     }
 
-    let num_re = Regex::new(r#"#\s*define\s+VERSION_NUMBER\s+([0-9]+(?:\.[0-9]+)+)"#).ok()?;
-    if let Some(caps) = num_re.captures(header) {
+    if let Some(caps) = re.num_def.captures(header) {
         return Some(format!("v{}", caps.get(1)?.as_str()));
     }
 
-    let maj_re = Regex::new(r#"#\s*define\s+MAJOR_VERSION\s+([0-9]+)"#).ok()?;
-    let min_re = Regex::new(r#"#\s*define\s+MINOR_VERSION\s+([0-9]+)"#).ok()?;
-    let pat_re = Regex::new(r#"#\s*define\s+PATCH_VERSION\s+([0-9]+)"#).ok()?;
-    if let (Some(maj), Some(min)) = (maj_re.captures(header), min_re.captures(header)) {
+    if let (Some(maj), Some(min)) = (re.major.captures(header), re.minor.captures(header)) {
         let ma = maj.get(1)?.as_str();
         let mi = min.get(1)?.as_str();
-        if let Some(pat) = pat_re.captures(header) {
+        if let Some(pat) = re.patch.captures(header) {
             return Some(format!("v{ma}.{mi}.{}", pat.get(1)?.as_str()));
         }
         return Some(format!("v{ma}.{mi}"));
@@ -2960,5 +3599,96 @@ mod tests {
 
         sort_search_items(&mut items, SortOrder::Name);
         assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), vec![2, 3, 1]);
+    }
+
+    #[test]
+    fn ttl_cache_evicts_lru_and_expires() {
+        let mut cache = TtlCache::new(Duration::from_secs(60), 2);
+        cache.insert("a".to_string(), 1);
+        cache.insert("b".to_string(), 2);
+        assert_eq!(cache.get("a"), Some(1));
+        cache.insert("c".to_string(), 3);
+        assert_eq!(cache.get("b"), None);
+        assert_eq!(cache.get("a"), Some(1));
+        assert_eq!(cache.get("c"), Some(3));
+
+        let mut short = TtlCache::new(Duration::from_millis(0), 2);
+        short.insert("x".to_string(), 99);
+        assert_eq!(short.get("x"), None);
+    }
+
+    #[test]
+    fn swr_cache_round_trips_library_and_featured() {
+        let unique = format!(
+            "sm64mm_swr_test_{}_{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let thumbs = root.join("thumbs");
+        let client = CatalogueClient::new(thumbs).unwrap();
+        let cat_dir = root.join("catalogue");
+        std::fs::create_dir_all(&cat_dir).unwrap();
+
+        let sample = ModSummary {
+            id: 149,
+            slug: "character-select".to_string(),
+            title: "Character Select".to_string(),
+            version: Some("v1.16.3".to_string()),
+            author: "Squishy6094".to_string(),
+            author_id: None,
+            tagline: "Pick characters".to_string(),
+            category_id: Some(4),
+            category_name: Some("Custom Characters".to_string()),
+            url: "https://mods.sm64coopdx.com/mods/character-select.149/".to_string(),
+            icon_url: None,
+            created_ts: None,
+            updated_ts: None,
+            downloads: Some(100),
+            rating: Some(4.5),
+            rating_count: Some(10),
+            featured: true,
+            download_mode: DownloadModeHint::ExternalGitHub,
+        };
+        let page = CataloguePage {
+            items: vec![sample.clone()],
+            page: 1,
+            total_pages: 1,
+            total_items: Some(1),
+            is_search: false,
+        };
+
+        std::fs::write(
+            cat_dir.join(SWR_LIBRARY_FILE),
+            serde_json::to_vec(&page).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            cat_dir.join(SWR_FEATURED_FILE),
+            serde_json::to_vec(&vec![sample]).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(client.load_cached_library_page(), Some(page));
+        assert_eq!(client.load_cached_featured().map(|v| v.len()), Some(1));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn downscaled_cache_bytes_are_smaller_and_valid() {
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(1280, 720, Rgba([40, 120, 220, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let orig_len = png_bytes.len();
+
+        let ((w, h, rgba), cached) = decode_downscale_and_prepare_cache(png_bytes).unwrap();
+        assert_eq!(w, 640);
+        assert_eq!(h, 360);
+        assert_eq!(rgba.len(), (640 * 360 * 4) as usize);
+        assert!(cached.len() <= orig_len);
+        assert!(image::guess_format(&cached).is_ok());
     }
 }

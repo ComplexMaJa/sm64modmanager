@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use egui::epaint::{Mesh, Vertex};
 use egui::{
@@ -394,12 +394,19 @@ fn load_texture_from_png(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Optio
     Some(ctx.load_texture(name, image, TextureOptions::LINEAR))
 }
 
+fn cached_app_star_rgba() -> Option<&'static (u32, u32, Vec<u8>)> {
+    static STAR_CACHE: OnceLock<Option<(u32, u32, Vec<u8>)>> = OnceLock::new();
+    STAR_CACHE
+        .get_or_init(|| decode_png_rgba(APP_STAR_PNG))
+        .as_ref()
+}
+
 pub fn load_window_icon() -> Option<egui::IconData> {
-    let (width, height, rgba) = decode_png_rgba(APP_STAR_PNG)?;
+    let (width, height, rgba) = cached_app_star_rgba()?;
     Some(egui::IconData {
-        rgba,
-        width,
-        height,
+        rgba: rgba.clone(),
+        width: *width,
+        height: *height,
     })
 }
 
@@ -420,7 +427,10 @@ impl ThemeTextures {
             hero_sky: load_texture_from_png(ctx, "theme_hero_sky", HERO_SKY_PNG),
             hero_emblem: load_texture_from_png(ctx, "theme_hero_emblem", HERO_EMBLEM_PNG),
             game_icon: None,
-            app_star: load_texture_from_png(ctx, "theme_app_star", APP_STAR_PNG),
+            app_star: cached_app_star_rgba().map(|(w, h, rgba)| {
+                let image = ColorImage::from_rgba_unmultiplied([*w as usize, *h as usize], rgba);
+                ctx.load_texture("theme_app_star", image, TextureOptions::LINEAR)
+            }),
             placeholder_thumb: load_texture_from_png(
                 ctx,
                 "theme_placeholder_thumb",
@@ -527,6 +537,15 @@ pub fn sample_gradient(stops: &[(f32, Color32)], t: f32) -> Color32 {
     stops.last().unwrap().1
 }
 
+fn corner_segments(radius: CornerRadius) -> usize {
+    let max_r = radius.nw.max(radius.ne).max(radius.sw).max(radius.se);
+    if max_r <= 12 {
+        4
+    } else {
+        6
+    }
+}
+
 /// Builds clockwise perimeter points of a rounded rectangle.
 fn rounded_rect_points(rect: Rect, radius: CornerRadius, segments: usize) -> Vec<Pos2> {
     let half_w = rect.width() * 0.5;
@@ -605,7 +624,7 @@ pub fn paint_rounded_rect_gradient(
     if rect.width() <= 0.5 || rect.height() <= 0.5 {
         return;
     }
-    let pts = rounded_rect_points(rect, radius, 8);
+    let pts = rounded_rect_points(rect, radius, corner_segments(radius));
     if pts.len() < 3 {
         return;
     }
@@ -645,7 +664,7 @@ pub fn paint_h_gradient(
     if rect.width() <= 0.5 || rect.height() <= 0.5 {
         return;
     }
-    let pts = rounded_rect_points(rect, radius, 8);
+    let pts = rounded_rect_points(rect, radius, corner_segments(radius));
     if pts.len() < 3 {
         return;
     }
@@ -803,7 +822,7 @@ pub fn draw_cover_image_painter(
         return;
     }
     let uv = cover_uv(tex.size_vec2(), rect.size(), zoom, right_bias);
-    let pts = rounded_rect_points(rect, corner_radius, 8);
+    let pts = rounded_rect_points(rect, corner_radius, corner_segments(corner_radius));
     if pts.len() < 3 {
         return;
     }

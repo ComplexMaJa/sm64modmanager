@@ -37,10 +37,19 @@ fn main() -> eframe::Result<()> {
     install_panic_logger();
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
+    if cfg!(debug_assertions) {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .try_init();
+    } else {
+        // Avoid Windows GUI closed-stderr-pipe panics when launched without a console.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .with_writer(std::io::sink)
+            .try_init();
+    }
 
     let settings = storage::load_settings();
     let native_decorations = settings.window_chrome == WindowChromeMode::Native;

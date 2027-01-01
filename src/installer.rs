@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::future::Future;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -38,7 +38,10 @@ const SPEED_EMA_ALPHA: f64 = 0.25;
 const MAX_ZIP_ENTRIES: usize = 5_000;
 const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 1_536 * 1024 * 1024; // 1.5 GiB
 const LUA_HEADER_READ_LIMIT: u64 = 64 * 1024;
-const COPY_BUFFER_SIZE: usize = 64 * 1024;
+const DOWNLOAD_BUF_SIZE: usize = 256 * 1024;
+const EXTRACT_BUF_SIZE: usize = 256 * 1024;
+const EXTRACT_FILE_WRITER_BUF: usize = 64 * 1024;
+const MAX_CONCURRENT_EXTRACTIONS: usize = 2;
 
 static MANIFEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -252,6 +255,7 @@ struct EngineInner {
     temp_dir: PathBuf,
     client: Client,
     concurrency: Arc<ConcurrencyController>,
+    extract_sem: Arc<Semaphore>,
     tx: mpsc::UnboundedSender<AppEvent>,
     jobs: Mutex<HashMap<u64, Arc<JobSlot>>>,
     runtime: RuntimeHandle,
@@ -313,6 +317,11 @@ impl InstallerEngine {
         let client = Client::builder()
             .user_agent(USER_AGENT)
             .connect_timeout(CONNECT_TIMEOUT)
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Some(Duration::from_secs(90)))
+            .no_gzip()
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
             .context("Failed to build HTTP client for installer")?;
@@ -324,6 +333,7 @@ impl InstallerEngine {
                 temp_dir,
                 client,
                 concurrency: Arc::new(ConcurrencyController::new(concurrency)),
+                extract_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_EXTRACTIONS)),
                 tx,
                 jobs: Mutex::new(HashMap::new()),
                 runtime,
@@ -556,6 +566,17 @@ async fn wait_for_non_run(rx: &mut watch::Receiver<ControlSignal>) -> ControlSig
     }
 }
 
+async fn wait_for_cancel(rx: &mut watch::Receiver<ControlSignal>) -> ControlSignal {
+    loop {
+        if *rx.borrow() == ControlSignal::Cancel {
+            return ControlSignal::Cancel;
+        }
+        if rx.changed().await.is_err() {
+            return ControlSignal::Cancel;
+        }
+    }
+}
+
 async fn run_job(
     inner: Arc<EngineInner>,
     slot: Arc<JobSlot>,
@@ -592,11 +613,11 @@ async fn run_job(
     }
 
     if !is_resume {
-        let _ = fs::remove_file(&slot.part_path);
+        let _ = tokio::fs::remove_file(&slot.part_path).await;
     }
 
     // Acquire dynamic semaphore slot while still reacting promptly to Pause/Cancel.
-    let _permit = tokio::select! {
+    let download_permit = tokio::select! {
         res = inner.concurrency.acquire() => {
             match res {
                 Ok(p) => p,
@@ -646,6 +667,10 @@ async fn run_job(
     )
     .await;
 
+    // Release the network download slot immediately so the next queued download
+    // can stream in parallel while this job extracts to disk.
+    drop(download_permit);
+
     let effective_filename = match download_result {
         Ok(DownloadOutcome::Completed { filename }) => filename,
         Ok(DownloadOutcome::Paused) => {
@@ -665,6 +690,31 @@ async fn run_job(
                 }
                 fail_job(&inner, &slot, my_gen, format!("{err:#}"), err.clear_part());
             }
+            return;
+        }
+    };
+
+    if slot.generation.load(Ordering::Acquire) != my_gen {
+        return;
+    }
+    if *control_rx.borrow() == ControlSignal::Cancel {
+        handle_stop_signal(&inner, &slot, my_gen, ControlSignal::Cancel);
+        return;
+    }
+
+    // Limit concurrent disk extractions separately from download concurrency.
+    let _extract_permit = tokio::select! {
+        res = Arc::clone(&inner.extract_sem).acquire_owned() => {
+            match res {
+                Ok(p) => p,
+                Err(_) => {
+                    fail_job(&inner, &slot, my_gen, "Extraction semaphore closed".to_string(), false);
+                    return;
+                }
+            }
+        }
+        sig = wait_for_cancel(&mut control_rx) => {
+            handle_stop_signal(&inner, &slot, my_gen, sig);
             return;
         }
     };
@@ -699,7 +749,7 @@ async fn run_job(
 
     match extract_result {
         Ok(Ok((installed, warning))) => {
-            let _ = fs::remove_file(&slot.part_path);
+            let _ = tokio::fs::remove_file(&slot.part_path).await;
             let final_size = installed.size_bytes;
             let completed_job = slot.update_snapshot(|j| {
                 j.state = DownloadJobState::Completed;
@@ -885,7 +935,8 @@ async fn download_to_part(
     control_rx: &mut watch::Receiver<ControlSignal>,
 ) -> std::result::Result<DownloadOutcome, DownloadError> {
     if let Some(parent) = slot.part_path.parent() {
-        fs::create_dir_all(parent)
+        tokio::fs::create_dir_all(parent)
+            .await
             .with_context(|| format!("Failed to create temp directory {}", parent.display()))
             .map_err(DownloadError::fatal)?;
     }
@@ -894,7 +945,10 @@ async fn download_to_part(
 
     loop {
         let existing_len = if use_range {
-            fs::metadata(&slot.part_path).map(|m| m.len()).unwrap_or(0)
+            tokio::fs::metadata(&slot.part_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0)
         } else {
             0
         };
@@ -922,12 +976,24 @@ async fn download_to_part(
         };
 
         let status = response.status();
-        let headers = response.headers().clone();
+        let content_length = response.content_length();
+        let (is_html, accept_ranges_bytes, content_range_total, filename) = {
+            let headers = response.headers();
+            (
+                is_html_content_type(headers),
+                headers
+                    .get(ACCEPT_RANGES)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|val| val.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("bytes")))
+                    .unwrap_or(false),
+                parse_content_range_total(headers),
+                pick_effective_filename(headers, url, &slot.req.selected_option),
+            )
+        };
 
         if status == StatusCode::RANGE_NOT_SATISFIABLE {
-            if let Some(total) = parse_content_range_total(&headers) {
+            if let Some(total) = content_range_total {
                 if existing_len > 0 && existing_len == total {
-                    let filename = pick_effective_filename(&headers, url, &slot.req.selected_option);
                     let job = slot.update_snapshot(|j| {
                         j.downloaded_bytes = existing_len;
                         j.total_bytes = Some(total);
@@ -942,7 +1008,7 @@ async fn download_to_part(
             if !restarted_after_416 {
                 restarted_after_416 = true;
                 use_range = false;
-                let _ = fs::remove_file(&slot.part_path);
+                let _ = tokio::fs::remove_file(&slot.part_path).await;
                 continue;
             }
             return Err(DownloadError::fatal(anyhow!(
@@ -960,37 +1026,29 @@ async fn download_to_part(
             });
         }
 
-        if is_html_content_type(&headers) {
+        if is_html {
             return Err(DownloadError::fatal(anyhow!(
                 "Server returned an HTML page instead of a mod file. Open the mod page in your browser to download manually."
             )));
         }
 
-        let accept_ranges_bytes = headers
-            .get(ACCEPT_RANGES)
-            .and_then(|v| v.to_str().ok())
-            .map(|val| val.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("bytes")))
-            .unwrap_or(false);
-
         let (mut downloaded_bytes, total_bytes, supports_range, append) =
             if status == StatusCode::PARTIAL_CONTENT && use_range && existing_len > 0 {
-                let total = parse_content_range_total(&headers)
-                    .or_else(|| response.content_length().map(|len| existing_len + len));
+                let total = content_range_total
+                    .or_else(|| content_length.map(|len| existing_len + len));
                 (existing_len, total, true, true)
             } else {
-                let total = response.content_length().or(slot.req.selected_option.size_bytes);
+                let total = content_length.or(slot.req.selected_option.size_bytes);
                 (0u64, total, accept_ranges_bytes, false)
             };
 
-        let filename = pick_effective_filename(&headers, url, &slot.req.selected_option);
-
         let http_content_length = if append {
-            response.content_length().map(|len| existing_len + len)
+            content_length.map(|len| existing_len + len)
         } else {
-            response.content_length()
+            content_length
         };
 
-        let mut file = if append {
+        let raw_file = if append {
             tokio::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -1008,6 +1066,7 @@ async fn download_to_part(
                 .with_context(|| format!("Failed to create {}", slot.part_path.display()))
                 .map_err(DownloadError::fatal)?
         };
+        let mut file = tokio::io::BufWriter::with_capacity(DOWNLOAD_BUF_SIZE, raw_file);
 
         let start_job = slot.update_snapshot(|j| {
             j.state = DownloadJobState::Downloading;
@@ -1032,6 +1091,11 @@ async fn download_to_part(
                 sig = wait_for_non_run(control_rx) => {
                     let _ = file.flush().await;
                     drop(file);
+                    slot.update_snapshot(|j| {
+                        j.downloaded_bytes = downloaded_bytes;
+                        j.total_bytes = total_bytes;
+                        j.supports_range = supports_range;
+                    });
                     return Ok(match sig {
                         ControlSignal::Pause => DownloadOutcome::Paused,
                         ControlSignal::Cancel => DownloadOutcome::Cancelled,
@@ -1465,7 +1529,7 @@ fn validate_zip_entries<R: Read + io::Seek>(
 
     for index in 0..archive.len() {
         let entry = archive
-            .by_index(index)
+            .by_index_raw(index)
             .with_context(|| format!("Failed reading zip entry #{index}"))?;
 
         let raw_name = entry.name().to_string();
@@ -1729,11 +1793,11 @@ fn copy_bounded<R: Read, W: Write>(
     mut reader: R,
     mut writer: W,
     remaining_budget: &mut u64,
+    buf: &mut [u8],
 ) -> Result<u64> {
-    let mut buf = vec![0u8; COPY_BUFFER_SIZE];
     let mut written = 0u64;
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = reader.read(buf)?;
         if n == 0 {
             break;
         }
@@ -1746,6 +1810,31 @@ fn copy_bounded<R: Read, W: Write>(
         written += n_u64;
     }
     Ok(written)
+}
+
+fn verify_rel_path_normal(rel_path: &Path) -> Result<()> {
+    if rel_path.is_absolute()
+        || rel_path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        bail!("Unsafe relative extraction path rejected: '{}'", rel_path.display());
+    }
+    Ok(())
+}
+
+fn stage_file_move_or_copy(source_path: &Path, staging_path: &Path) -> Result<()> {
+    if fs::rename(source_path, staging_path).is_ok() {
+        return Ok(());
+    }
+    fs::copy(source_path, staging_path).with_context(|| {
+        format!(
+            "Failed staging file from {} to {}",
+            source_path.display(),
+            staging_path.display()
+        )
+    })?;
+    Ok(())
 }
 
 fn atomic_swap_path(staging: &Path, final_target: &Path, job_id: u64) -> Result<()> {
@@ -2048,15 +2137,17 @@ where
             let staging = parent.join(format!(".staging-{}.lua", req.job_id));
             let final_path = parent.join(&target_name);
             cleanup_path(&staging);
-            fs::copy(source_path, &staging).with_context(|| {
-                format!("Failed staging lua file to {}", staging.display())
-            })?;
+            if is_cancelled() {
+                bail!("Install cancelled");
+            }
+            let src_len = fs::metadata(source_path).ok().map(|m| m.len());
+            stage_file_move_or_copy(source_path, &staging)?;
             if is_cancelled() {
                 cleanup_path(&staging);
                 bail!("Install cancelled");
             }
             atomic_swap_path(&staging, &final_path, req.job_id)?;
-            (InstallTargetKind::Mods, final_path, false, None)
+            (InstallTargetKind::Mods, final_path, false, src_len)
         }
         DetectedFileKind::SingleIni => {
             let parent = req
@@ -2080,21 +2171,24 @@ where
             }
             let staging = parent.join(format!(".staging-{}.ini", req.job_id));
             cleanup_path(&staging);
-            fs::copy(source_path, &staging).with_context(|| {
-                format!("Failed staging palette file to {}", staging.display())
-            })?;
+            if is_cancelled() {
+                bail!("Install cancelled");
+            }
+            let src_len = fs::metadata(source_path).ok().map(|m| m.len());
+            stage_file_move_or_copy(source_path, &staging)?;
             if is_cancelled() {
                 cleanup_path(&staging);
                 bail!("Install cancelled");
             }
             atomic_swap_path(&staging, &final_path, req.job_id)?;
-            (InstallTargetKind::Palettes, final_path, false, None)
+            (InstallTargetKind::Palettes, final_path, false, src_len)
         }
         DetectedFileKind::Zip => {
             let zip_file = File::open(source_path)
                 .with_context(|| format!("Failed opening archive {}", source_path.display()))?;
+            let buffered_zip = BufReader::with_capacity(EXTRACT_BUF_SIZE, zip_file);
             let mut archive =
-                ZipArchive::new(zip_file).context("Downloaded file is not a valid zip archive")?;
+                ZipArchive::new(buffered_zip).context("Downloaded file is not a valid zip archive")?;
             let entries = validate_zip_entries(&mut archive)?;
             let plan = classify_zip_layout(
                 &entries,
@@ -2122,8 +2216,18 @@ where
                         format!("Failed creating staging directory {}", staging_dir.display())
                     })?;
 
+                    // Canonicalize staging_dir once instead of per zip entry.
+                    // Every entry is strictly pre-validated to contain only Component::Normal
+                    // segments inside this freshly created empty directory.
+                    let staging_key = normalize_path_key(&staging_dir);
+                    let staging_prefix = format!("{staging_key}\\");
+                    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+                    created_dirs.insert(staging_dir.clone());
+                    let mut copy_buf = vec![0u8; EXTRACT_BUF_SIZE];
+
                     let mut remaining_budget = MAX_ZIP_UNCOMPRESSED_BYTES;
                     let mut extracted_files = 0usize;
+                    let mut total_extracted_bytes = 0u64;
 
                     for entry_meta in &entries {
                         if is_cancelled() {
@@ -2144,40 +2248,81 @@ where
                                 return Err(e);
                             }
                         };
+                        if let Err(e) = verify_rel_path_normal(&rel_path) {
+                            cleanup_path(&staging_dir);
+                            return Err(e);
+                        }
                         let dest_path = staging_dir.join(&rel_path);
-                        if !is_path_inside_dir(&dest_path, &staging_dir) {
+                        let lexical_key = format!(
+                            "{staging_prefix}{}",
+                            rel_path.to_string_lossy().replace('/', "\\").to_ascii_lowercase()
+                        );
+                        if !lexical_key.starts_with(&staging_prefix) {
                             cleanup_path(&staging_dir);
                             bail!("Zip entry escaped staging directory: '{}'", dest_path.display());
                         }
 
                         if entry_meta.is_dir {
-                            if let Err(e) = fs::create_dir_all(&dest_path) {
-                                cleanup_path(&staging_dir);
-                                return Err(e.into());
+                            if !created_dirs.contains(&dest_path) {
+                                if let Err(e) = fs::create_dir_all(&dest_path) {
+                                    cleanup_path(&staging_dir);
+                                    return Err(e.into());
+                                }
+                                created_dirs.insert(dest_path);
                             }
                             continue;
                         }
 
                         if let Some(parent) = dest_path.parent() {
-                            if let Err(e) = fs::create_dir_all(parent) {
-                                cleanup_path(&staging_dir);
-                                return Err(e.into());
+                            if !created_dirs.contains(parent) {
+                                if let Err(e) = fs::create_dir_all(parent) {
+                                    cleanup_path(&staging_dir);
+                                    return Err(e.into());
+                                }
+                                // Memoize and verify symlink safety once per unique directory chain.
+                                let mut cur = parent;
+                                while cur != staging_dir && !created_dirs.contains(cur) {
+                                    if fs::symlink_metadata(cur)
+                                        .map(|m| m.file_type().is_symlink())
+                                        .unwrap_or(false)
+                                    {
+                                        cleanup_path(&staging_dir);
+                                        bail!("Unsafe symlink directory encountered in staging: '{}'", cur.display());
+                                    }
+                                    created_dirs.insert(cur.to_path_buf());
+                                    match cur.parent() {
+                                        Some(p) => cur = p,
+                                        None => break,
+                                    }
+                                }
                             }
                         }
 
-                        let extract_res = (|| -> Result<()> {
+                        let extract_res = (|| -> Result<u64> {
                             let zip_entry = archive.by_index(entry_meta.index)?;
-                            let mut out = File::create(&dest_path).with_context(|| {
+                            let raw_out = File::create(&dest_path).with_context(|| {
                                 format!("Failed creating extracted file {}", dest_path.display())
                             })?;
-                            copy_bounded(zip_entry, &mut out, &mut remaining_budget)?;
-                            Ok(())
+                            let mut out = BufWriter::with_capacity(EXTRACT_FILE_WRITER_BUF, raw_out);
+                            let written = copy_bounded(
+                                zip_entry,
+                                &mut out,
+                                &mut remaining_budget,
+                                &mut copy_buf,
+                            )?;
+                            out.flush()?;
+                            Ok(written)
                         })();
-                        if let Err(e) = extract_res {
-                            cleanup_path(&staging_dir);
-                            return Err(e);
+                        match extract_res {
+                            Ok(written) => {
+                                total_extracted_bytes = total_extracted_bytes.saturating_add(written);
+                                extracted_files += 1;
+                            }
+                            Err(e) => {
+                                cleanup_path(&staging_dir);
+                                return Err(e);
+                            }
                         }
-                        extracted_files += 1;
                     }
 
                     if extracted_files == 0 {
@@ -2186,7 +2331,8 @@ where
                     }
 
                     atomic_swap_path(&staging_dir, &final_path, req.job_id)?;
-                    (target_kind, final_path, true, None)
+                    crate::game::invalidate_mod_size_cache();
+                    (target_kind, final_path, true, Some(total_extracted_bytes))
                 }
                 ZipInstallPlan::PaletteFiles { parent_dir } => {
                     fs::create_dir_all(&parent_dir).with_context(|| {
@@ -2208,6 +2354,7 @@ where
                         .map(|m| normalize_path_key(&m.path))
                         .collect();
 
+                    let mut copy_buf = vec![0u8; EXTRACT_BUF_SIZE];
                     let mut remaining_budget = MAX_ZIP_UNCOMPRESSED_BYTES;
                     let mut installed_paths: Vec<PathBuf> = Vec::new();
                     let mut skipped_existing = 0usize;
@@ -2239,8 +2386,16 @@ where
 
                         let copy_res = (|| -> Result<u64> {
                             let zip_entry = archive.by_index(entry_meta.index)?;
-                            let mut out = File::create(&staging_file)?;
-                            copy_bounded(zip_entry, &mut out, &mut remaining_budget)
+                            let raw_out = File::create(&staging_file)?;
+                            let mut out = BufWriter::with_capacity(EXTRACT_FILE_WRITER_BUF, raw_out);
+                            let written = copy_bounded(
+                                zip_entry,
+                                &mut out,
+                                &mut remaining_budget,
+                                &mut copy_buf,
+                            )?;
+                            out.flush()?;
+                            Ok(written)
                         })();
                         let written = match copy_res {
                             Ok(n) => n,
@@ -2333,12 +2488,13 @@ where
 
     let mut config_warning: Option<String> = None;
     if persist_manifest {
+        let final_target_key = normalize_path_key(&final_target);
         let _guard = manifest_mutex().lock().unwrap_or_else(|e| e.into_inner());
         let mut manifest = storage::load_manifest();
-        let old_entry = find_matching_manifest_entry(&manifest, req, &final_target);
+        let old_entry = find_matching_manifest_entry(&manifest, req, &final_target_key);
 
         if let Some(old) = old_entry {
-            let path_changed = !paths_equal_ci(&old.path, &final_target);
+            let path_changed = normalize_path_key(&old.path) != final_target_key;
             let token_changed = !old.enable_token.eq_ignore_ascii_case(&installed.enable_token)
                 || old.target_kind != installed.target_kind;
             if !path_changed {
@@ -2378,7 +2534,7 @@ where
         }
 
         manifest.retain(|entry| {
-            let same_path = paths_equal_ci(&entry.path, &final_target);
+            let same_path = normalize_path_key(&entry.path) == final_target_key;
             let same_key = entry.local_key == installed.local_key
                 || (req.existing_local_key.as_deref() == Some(entry.local_key.as_str())
                     && req.is_update);
@@ -2466,14 +2622,17 @@ fn can_overwrite_palette(path: &Path, req: &InstallRequest, persist_manifest: bo
 fn find_matching_manifest_entry(
     manifest: &[InstalledMod],
     req: &InstallRequest,
-    final_target: &Path,
+    final_target_key: &str,
 ) -> Option<InstalledMod> {
     if let Some(ref key) = req.existing_local_key {
         if let Some(found) = manifest.iter().find(|m| &m.local_key == key) {
             return Some(found.clone());
         }
     }
-    if let Some(found) = manifest.iter().find(|m| paths_equal_ci(&m.path, final_target)) {
+    if let Some(found) = manifest
+        .iter()
+        .find(|m| normalize_path_key(&m.path) == final_target_key)
+    {
         return Some(found.clone());
     }
     if req.is_update {
@@ -2515,17 +2674,19 @@ fn remove_mod_unchecked(mod_info: &InstalledMod, update_manifest: bool) -> Resul
     if meta.is_dir() {
         fs::remove_dir_all(&mod_info.path)
             .with_context(|| format!("Failed removing mod folder {}", mod_info.path.display()))?;
+        crate::game::invalidate_mod_size_cache();
     } else {
         fs::remove_file(&mod_info.path)
             .with_context(|| format!("Failed removing mod file {}", mod_info.path.display()))?;
     }
 
     if update_manifest {
+        let target_key = normalize_path_key(&mod_info.path);
         let _guard = manifest_mutex().lock().unwrap_or_else(|e| e.into_inner());
         let mut manifest = storage::load_manifest();
         let before = manifest.len();
         manifest.retain(|entry| {
-            entry.local_key != mod_info.local_key && !paths_equal_ci(&entry.path, &mod_info.path)
+            entry.local_key != mod_info.local_key && normalize_path_key(&entry.path) != target_key
         });
         if manifest.len() != before {
             storage::save_manifest(&manifest).context("Failed saving manifest after removal")?;
@@ -3084,21 +3245,20 @@ mod tests {
         let part_path = tmp.path.join("tmp").join("job_9001.part");
         engine.enqueue(req);
 
-        // Wait until Downloading starts and .part receives the first chunk.
+        // Wait until Downloading starts, then allow the first 32 KB chunk to arrive before pausing.
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut saw_downloading = false;
         while Instant::now() < deadline {
             if let Ok(AppEvent::DownloadProgress(job)) = rx.try_recv() {
                 if job.state == DownloadJobState::Downloading && job.supports_range {
                     saw_downloading = true;
+                    break;
                 }
             }
-            if saw_downloading && fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0) >= 1024 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(10));
         }
         assert!(saw_downloading, "Expected Downloading state with supports_range=true");
+        std::thread::sleep(Duration::from_millis(150));
 
         engine.pause_job(9001);
 

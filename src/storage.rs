@@ -8,8 +8,9 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat, ImageReader, Limits};
+use image::{DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, Limits};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
@@ -109,15 +110,27 @@ fn save_profile_image_in_dir(dest_dir: &Path, profile_id: &str, src_path: &Path)
         img
     };
 
-    let final_img = if cropped.width() > PROFILE_COVER_W || cropped.height() > PROFILE_COVER_H {
-        cropped.resize_exact(PROFILE_COVER_W, PROFILE_COVER_H, FilterType::Lanczos3)
-    } else {
+    let rgba = if cropped.width() > PROFILE_COVER_W || cropped.height() > PROFILE_COVER_H {
         cropped
+            .resize_exact(PROFILE_COVER_W, PROFILE_COVER_H, FilterType::Lanczos3)
+            .to_rgba8()
+    } else {
+        cropped.to_rgba8()
     };
 
     let mut png_bytes = Vec::new();
-    final_img
-        .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+    let encoder = PngEncoder::new_with_quality(
+        &mut png_bytes,
+        CompressionType::Fast,
+        PngFilterType::Sub,
+    );
+    encoder
+        .write_image(
+            rgba.as_raw(),
+            rgba.width(),
+            rgba.height(),
+            ExtendedColorType::Rgba8,
+        )
         .context("Failed to encode profile cover as PNG")?;
 
     let safe_id = sanitize_folder_name(profile_id);
@@ -136,6 +149,24 @@ fn copy_profile_image_in_dir(
     src_image: &Path,
     new_profile_id: &str,
 ) -> Result<PathBuf> {
+    // Fast path: already-normalized PNG inside `dest_dir` needs no re-decode/re-encode.
+    if let (Ok(root), Ok(canon_src)) = (fs::canonicalize(dest_dir), fs::canonicalize(src_image)) {
+        if canon_src.starts_with(&root) && canon_src.is_file() {
+            let len = fs::metadata(&canon_src).map(|m| m.len()).unwrap_or(0);
+            if len > 0 && len <= MAX_PROFILE_IMAGE_BYTES {
+                if let Ok(bytes) = fs::read(&canon_src) {
+                    if matches!(image::guess_format(&bytes), Ok(ImageFormat::Png)) {
+                        let safe_id = sanitize_folder_name(new_profile_id);
+                        let dest = dest_dir.join(format!("{safe_id}.png"));
+                        if fs::canonicalize(&dest).ok().as_ref() != Some(&canon_src) {
+                            write_bytes_atomic(&dest, &bytes)?;
+                        }
+                        return Ok(dest);
+                    }
+                }
+            }
+        }
+    }
     save_profile_image_in_dir(dest_dir, new_profile_id, src_image)
 }
 
@@ -201,15 +232,23 @@ pub fn notifications_path() -> PathBuf {
     data_dir().join("notifications.json")
 }
 
-/// Writes raw bytes atomically by creating a sibling temp file, syncing to disk,
-/// and renaming over `path` (retrying briefly on Windows sharing violations).
+/// Writes raw bytes atomically with durability (`fsync = true`) by creating a sibling temp file,
+/// syncing to disk, and renaming over `path` (retrying briefly on Windows sharing violations).
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_bytes_atomic_opts(path, bytes, true)
+}
+
+/// Writes raw bytes atomically with optional `sync_all()`. Pass `fsync = false` only for
+/// regenerable cache files to avoid expensive NTFS `FlushFileBuffers` stalls.
+pub fn write_bytes_atomic_opts(path: &Path, bytes: &[u8], fsync: bool) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .with_context(|| format!("Failed to create directory {}", parent.display()))?;
+    if !parent.is_dir() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create directory {}", parent.display()))?;
+    }
 
     let file_name = path
         .file_name()
@@ -222,9 +261,11 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         file.write_all(bytes).with_context(|| {
             format!("Failed to write temp file {}", tmp_path.display())
         })?;
-        file.sync_all().with_context(|| {
-            format!("Failed to sync temp file {}", tmp_path.display())
-        })?;
+        if fsync {
+            file.sync_all().with_context(|| {
+                format!("Failed to sync temp file {}", tmp_path.display())
+            })?;
+        }
         Ok(())
     })();
     drop(file);
@@ -376,18 +417,24 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
             Err(_) => continue,
         };
         for entry in entries.flatten() {
-            let entry_path = entry.path();
-            let meta = match fs::symlink_metadata(&entry_path) {
-                Ok(meta) => meta,
-                Err(_) => continue,
+            // On Windows, `entry.file_type()` and `entry.metadata()` reuse `WIN32_FIND_DATA`
+            // without issuing an extra `CreateFile`/`GetFileAttributes` syscall per file.
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => match fs::symlink_metadata(entry.path()) {
+                    Ok(meta) => meta.file_type(),
+                    Err(_) => continue,
+                },
             };
-            if meta.file_type().is_symlink() {
+            if ft.is_symlink() {
                 continue;
             }
-            if meta.is_file() {
-                total = total.saturating_add(meta.len());
-            } else if meta.is_dir() {
-                stack.push(entry_path);
+            if ft.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    total = total.saturating_add(meta.len());
+                }
+            } else if ft.is_dir() {
+                stack.push(entry.path());
             }
         }
     }
@@ -413,22 +460,25 @@ pub fn clear_cache_dir(path: &Path) -> Result<u64> {
     {
         let entry = entry?;
         let entry_path = entry.path();
-        let meta = match fs::symlink_metadata(&entry_path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(_) => match fs::symlink_metadata(&entry_path) {
+                Ok(meta) => meta.file_type(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            },
         };
 
-        if meta.file_type().is_symlink() {
+        if ft.is_symlink() {
             if fs::remove_file(&entry_path).is_err() {
                 let _ = fs::remove_dir(&entry_path);
             }
-        } else if meta.is_file() {
-            let len = meta.len();
+        } else if ft.is_file() {
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
             fs::remove_file(&entry_path)
                 .with_context(|| format!("Failed to remove {}", entry_path.display()))?;
             freed = freed.saturating_add(len);
-        } else if meta.is_dir() {
+        } else if ft.is_dir() {
             let bytes = dir_size_bytes(&entry_path);
             fs::remove_dir_all(&entry_path)
                 .with_context(|| format!("Failed to remove dir {}", entry_path.display()))?;
@@ -481,6 +531,19 @@ mod tests {
             .flatten()
             .collect();
         assert_eq!(entries.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_bytes_atomic_opts_no_fsync_works() {
+        let dir = unique_test_dir("nofsync");
+        let target = dir.join("cache.bin");
+        write_bytes_atomic_opts(&target, b"hello", false).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"hello");
+
+        write_bytes_atomic_opts(&target, b"world", false).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"world");
 
         let _ = fs::remove_dir_all(&dir);
     }
