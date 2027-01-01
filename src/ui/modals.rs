@@ -47,12 +47,14 @@ pub fn render_modals_and_popovers(
     let anim_dur = if state.settings.reduce_animations { 0.0 } else { 0.16 };
     let t = ctx.animate_bool_with_time(Id::new("modal_open_anim"), true, anim_dur);
 
-    // Dimmed click-catching backdrop
+    // Dimmed click-catching backdrop.
+    // Keep strictly on Order::Middle (above panels on Background, below all modal cards on Foreground)
+    // so egui area reordering after a backdrop click can never paint the scrim on top of a modal.
     Area::new(scrim_id)
-        .order(Order::Foreground)
+        .order(Order::Middle)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
-            let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
             let a = (t * 0x73 as f32).round() as u8;
             ui.painter()
                 .rect_filled(r, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0x0F, 0x17, 0x2A, a));
@@ -1686,19 +1688,22 @@ fn render_launch_menu_popover(
 // ---------------------------------------------------------------------------
 
 fn modal_shell(ui: &mut Ui, w: f32, h: f32, radius: u8, content: impl FnOnce(&mut Ui)) {
-    egui::Frame::NONE
-        .fill(theme::CARD_BG)
-        .corner_radius(CornerRadius::same(radius))
-        .stroke(Stroke::new(1.0_f32, theme::CARD_BORDER))
-        .shadow(theme::modal_shadow())
-        .inner_margin(egui::Margin::same(16))
-        .show(ui, |ui| {
-            ui.set_width(w - 32.0);
-            if h > 0.0 {
-                ui.set_height(h - 32.0);
-            }
-            content(ui);
-        });
+    // Absorb clicks/drags across the modal card surface so empty areas never pass through to the scrim.
+    ui.scope_builder(egui::UiBuilder::new().sense(Sense::click_and_drag()), |ui| {
+        egui::Frame::NONE
+            .fill(theme::CARD_BG)
+            .corner_radius(CornerRadius::same(radius))
+            .stroke(Stroke::new(1.0_f32, theme::CARD_BORDER))
+            .shadow(theme::modal_shadow())
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width(w - 32.0);
+                if h > 0.0 {
+                    ui.set_height(h - 32.0);
+                }
+                content(ui);
+            });
+    });
 }
 
 fn close_x_button(ui: &mut Ui) -> bool {

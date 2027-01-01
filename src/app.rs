@@ -2645,6 +2645,7 @@ impl ModManagerApp {
                     self.editing_profile_rename = opt_id;
                 }
                 UiAction::OpenCreateProfileModal => {
+                    self.active_popover = ActivePopover::None;
                     let enabled_tokens: Vec<String> = self
                         .installed_mods
                         .iter()
@@ -2669,6 +2670,7 @@ impl ModManagerApp {
                     });
                 }
                 UiAction::OpenEditProfileModal(id) => {
+                    self.active_popover = ActivePopover::None;
                     let Some(prof) = self.profiles.iter().find(|p| p.id == id).cloned() else {
                         self.push_toast(NotificationKind::Error, "Profile not found.");
                         continue;
