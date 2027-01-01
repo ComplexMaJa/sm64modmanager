@@ -1,0 +1,27 @@
+# Changelog
+
+All notable changes to **SM64CoopDX Mod Manager & Launcher** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.0.0] - 2027-01-01
+
+### Added
+- Native Windows desktop app built with Rust and `eframe`/`egui` `0.31` (`glow` backend), featuring a custom light theme and bundled Nunito fonts (SIL OFL 1.1).
+- Live `mods.sm64coopdx.com` catalogue integration across all 18 real categories, with featured carousel, search, pagination, 5 sort modes, mod detail modals, image galleries (up to 8 images), version history, multi-file overlays, GitHub release asset pickers, and local thumbnail caching.
+- Async download and installation engine with configurable concurrency (`1`–`4`), live speed/ETA display, HTTP Range pause/resume, automatic install routing (`mods/`, `dynos/packs/`, `palettes/`), atomic `.staging-*`/`.bak-*` swaps, and `sm64config.txt` token migration.
+- Honest dependency checker driven by category requirements (`Character Select`, `WiddlePets`), 9 known community libraries, and dependency links parsed from mod descriptions.
+- Mod update checker with startup and manual checks, per-version `Skip`/`Restore`, single-mod updates, and `Update All`.
+- Game launcher and bottom-left **SM64CoopDX Status** popover with upstream version checking, 8-point read-only **Verify Integrity** inspection, PE `VersionInfo` detection (with `VERSION_TEXT=` fallback), running-process detection, and `--console` / `--disable-mods` / `--skip-intro` launch flags.
+- Non-destructive **Profiles** manager supporting Table and Grid views, custom locally stored 16:9 PNG cover images, search/sort/filter/pagination, Create/Edit modal, Duplicate/Delete, `Last Played`/`Created`/`Last Updated` tracking, direct `--disable-mods --enable-mod` launching, `Apply to sm64config.txt` with `.sm64mm-bak` backup, and JSON export/import.
+- Windows executable icon and version metadata via `winresource` (`build.rs`) and GitHub Actions CI workflow (`.github/workflows/ci.yml`).
+
+### Security
+- Enforced archive extraction safeguards against zip-slip path traversal, symbolic links, and zip bombs (`5,000` max entries, `1.5 GiB` max uncompressed size).
+- Guarded built-in mods and blocked file/config mutations while `sm64coopdx.exe` is running.
+- Validated custom profile cover images via magic bytes (`25 MB` max input), resized to `640x360` PNGs, and restricted cover deletion strictly to `profile_images/`.
+- Zero telemetry, zero auto-execution of `coopdx_updater.exe`, and zero hardcoded personal game paths.
+
+### Notes
+- Initial public V1.0.0 release. No copyrighted ROMs or game binaries are included.
+- `mods.sm64coopdx.com` exposes no public unauthenticated JSON/RSS API, and search result cards omit ratings and download counts.

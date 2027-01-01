@@ -1,0 +1,24 @@
+# Build outputs
+/target/
+*.pdb
+
+# Temporary, partial, and backup files
+*.tmp
+*.part
+*.bak
+*.bak-*
+*.staging-*
+*.sm64mm-bak
+
+# Runtime diagnostics and fallback local data
+last_panic.txt
+sm64mm_data/
+
+# Editor / IDE settings
+.vscode/
+.idea/
+
+# OS metadata
+Thumbs.db
+Desktop.ini
+.DS_Store
