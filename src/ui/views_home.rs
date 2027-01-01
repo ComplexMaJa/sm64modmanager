@@ -451,8 +451,21 @@ fn render_hero_card(
         pos2(rect.left() + 14.0, rect.center().y - emblem_size * 0.5),
         vec2(emblem_size, emblem_size),
     );
-    if let Some(emb) = state.textures.hero_emblem.as_ref() {
-        egui::Image::from_texture((emb.id(), emb_rect.size())).paint_at(ui, emb_rect);
+    if let Some(emb) = state
+        .textures
+        .game_icon
+        .as_ref()
+        .or(state.textures.hero_emblem.as_ref())
+    {
+        let [tw, th] = emb.size();
+        let (dw, dh) = if tw > 0 && th > 0 {
+            let s = (emblem_size / tw as f32).min(emblem_size / th as f32);
+            (tw as f32 * s, th as f32 * s)
+        } else {
+            (emblem_size, emblem_size)
+        };
+        let fit_rect = Rect::from_center_size(emb_rect.center(), vec2(dw, dh));
+        egui::Image::from_texture((emb.id(), fit_rect.size())).paint_at(ui, fit_rect);
     } else {
         p.circle_filled(emb_rect.center(), emblem_size * 0.44, theme::LAUNCH_TOP);
         theme::draw_icon(p, emb_rect.center(), emblem_size * 0.42, UiIcon::Star, theme::STAR_GOLD);

@@ -407,6 +407,8 @@ pub struct ThemeTextures {
     pub sidebar_castle: Option<TextureHandle>,
     pub hero_sky: Option<TextureHandle>,
     pub hero_emblem: Option<TextureHandle>,
+    /// Actual SM64CoopDX executable icon extracted at runtime from `sm64coopdx.exe`.
+    pub game_icon: Option<TextureHandle>,
     pub app_star: Option<TextureHandle>,
     pub placeholder_thumb: Option<TextureHandle>,
 }
@@ -417,6 +419,7 @@ impl ThemeTextures {
             sidebar_castle: load_texture_from_png(ctx, "theme_sidebar_castle", SIDEBAR_CASTLE_PNG),
             hero_sky: load_texture_from_png(ctx, "theme_hero_sky", HERO_SKY_PNG),
             hero_emblem: load_texture_from_png(ctx, "theme_hero_emblem", HERO_EMBLEM_PNG),
+            game_icon: None,
             app_star: load_texture_from_png(ctx, "theme_app_star", APP_STAR_PNG),
             placeholder_thumb: load_texture_from_png(
                 ctx,
@@ -424,6 +427,16 @@ impl ThemeTextures {
                 PLACEHOLDER_THUMB_PNG,
             ),
         }
+    }
+
+    pub fn set_game_icon(&mut self, ctx: &egui::Context, icon: Option<(u32, u32, Vec<u8>)>) {
+        self.game_icon = icon.and_then(|(w, h, rgba)| {
+            if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
+                return None;
+            }
+            let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            Some(ctx.load_texture("theme_game_exe_icon", image, TextureOptions::LINEAR))
+        });
     }
 }
 

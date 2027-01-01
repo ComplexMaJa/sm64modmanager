@@ -3471,7 +3471,7 @@ dependencies = [
 
 [[package]]
 name = "sm64modmanager"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3491,7 +3491,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "sysinfo",
- "thiserror 2.0.30",
  "tokio",
  "tracing",
  "tracing-subscriber",

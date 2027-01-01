@@ -151,6 +151,100 @@ pub fn is_game_running() -> Option<u32> {
     None
 }
 
+/// Extracts the highest-resolution embedded icon (`RT_GROUP_ICON` / `RT_ICON`) from a Windows PE
+/// executable (e.g. `sm64coopdx.exe`) as `(width, height, rgba8)` bytes.
+/// Returns `None` if the executable has no valid icon resources or decoding fails.
+pub fn extract_exe_icon_rgba(exe_path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let map = FileMap::open(exe_path).ok()?;
+    let pe = PeFile::from_bytes(map.as_ref()).ok()?;
+    let resources = pe.resources().ok()?;
+
+    struct IconCandidate {
+        area: u64,
+        bit_count: u16,
+        width: u8,
+        height: u8,
+        color_count: u8,
+        reserved: u8,
+        planes: u16,
+        raw: Vec<u8>,
+    }
+
+    // Collect the best-scoring icon frame across all icon groups (0 dimension means 256px per ICO spec).
+    let mut best: Option<IconCandidate> = None;
+    for group in resources.icons().filter_map(|r| r.ok()).map(|(_, g)| g) {
+        for entry in group.entries() {
+            let Ok(raw) = group.image(entry.nId) else {
+                continue;
+            };
+            if raw.is_empty() || raw.len() > 16 * 1024 * 1024 {
+                continue;
+            }
+            let w = if entry.bWidth == 0 { 256u64 } else { u64::from(entry.bWidth) };
+            let h = if entry.bHeight == 0 { 256u64 } else { u64::from(entry.bHeight) };
+            let area = w * h;
+            let replace = match best.as_ref() {
+                None => true,
+                Some(b) => area > b.area || (area == b.area && entry.wBitCount > b.bit_count),
+            };
+            if replace {
+                best = Some(IconCandidate {
+                    area,
+                    bit_count: entry.wBitCount,
+                    width: entry.bWidth,
+                    height: entry.bHeight,
+                    color_count: entry.bColorCount,
+                    reserved: entry.bReserved,
+                    planes: entry.wPlanes,
+                    raw: raw.to_vec(),
+                });
+            }
+        }
+    }
+
+    let best = best?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(32 * 1024 * 1024);
+
+    let decoded = if best.raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let mut reader = image::ImageReader::with_format(
+            std::io::Cursor::new(&best.raw),
+            image::ImageFormat::Png,
+        );
+        reader.limits(limits);
+        reader.decode().ok()?
+    } else {
+        // Wrap single RT_ICON DIB frame in a minimal 22-byte ICO container.
+        let mut ico = Vec::with_capacity(22 + best.raw.len());
+        ico.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
+        ico.push(best.width);
+        ico.push(best.height);
+        ico.push(best.color_count);
+        ico.push(best.reserved);
+        ico.extend_from_slice(&best.planes.to_le_bytes());
+        ico.extend_from_slice(&best.bit_count.to_le_bytes());
+        ico.extend_from_slice(&(best.raw.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(&best.raw);
+
+        let mut reader = image::ImageReader::with_format(
+            std::io::Cursor::new(&ico),
+            image::ImageFormat::Ico,
+        );
+        reader.limits(limits);
+        reader.decode().ok()?
+    };
+
+    let rgba = decoded.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h, rgba.into_raw()))
+}
+
 /// Detects the SM64CoopDX version from PE `VersionInfo` (`FileVersion` / `ProductVersion`),
 /// falling back to scanning mapped binary bytes for `vX.Y(.Z)' VERSION_TEXT=`.
 pub fn detect_exe_version(exe_path: &Path) -> Option<String> {
@@ -1648,6 +1742,12 @@ mod tests {
         assert_eq!(report.total_count, 8);
         assert_eq!(report.passed_count, 8, "items: {:?}", report.items);
         assert!(report.all_ok);
+
+        let (iw, ih, rgba) =
+            extract_exe_icon_rgba(&status.exe_path).expect("sm64coopdx.exe should have an icon");
+        assert!(iw >= 32 && ih >= 32, "unexpected icon size: {iw}x{ih}");
+        assert_eq!(rgba.len(), (iw * ih * 4) as usize);
+        assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200));
     }
 
     #[test]

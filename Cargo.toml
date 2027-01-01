@@ -1,6 +1,6 @@
 [package]
 name = "sm64modmanager"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Desktop mod manager and launcher for Super Mario 64 Coop Deluxe (SM64CoopDX)"
 authors = ["SM64CoopDX Mod Manager Contributors"]
@@ -34,7 +34,6 @@ chrono = { version = "0.4", features = ["serde"] }
 sha2 = "0.10"
 hex = "0.4"
 anyhow = "1"
-thiserror = "2"
 pelite = "0.10"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

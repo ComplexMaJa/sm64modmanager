@@ -4,6 +4,16 @@ All notable changes to **SM64CoopDX Mod Manager & Launcher** are documented in t
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2027-01-02
+
+### Added
+- Extracts the actual embedded SM64CoopDX executable icon (`RT_GROUP_ICON` / `RT_ICON`) at runtime from `sm64coopdx.exe` for the top-bar game selector pill and Library hero card, falling back cleanly when no game installation is configured.
+- Added GitHub Actions release workflow (`.github/workflows/release.yml`) to build, zip, and publish Windows release binaries on `v*` tags.
+
+### Fixed
+- Fixed Windows 8.3 short-path mismatch (e.g. `RUNNER~1` vs `runneradmin` on GitHub Actions CI and short `%TEMP%`/`%APPDATA%` paths) in `is_path_inside_dir` by canonicalizing the deepest existing ancestor before appending missing zip entry components.
+- Removed unused `thiserror` dependency from `Cargo.toml`.
+
 ## [1.0.0] - 2027-01-01
 
 ### Added

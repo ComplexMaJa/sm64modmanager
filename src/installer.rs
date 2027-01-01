@@ -1811,12 +1811,51 @@ fn paths_equal_ci(a: &Path, b: &Path) -> bool {
 }
 
 fn normalize_path_key(p: &Path) -> String {
-    let resolved = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let resolved = canonicalize_with_missing_tail(p);
     let mut s = resolved.to_string_lossy().replace('/', "\\");
     if let Some(stripped) = s.strip_prefix(r"\\?\") {
         s = stripped.to_string();
     }
     s.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+/// Canonicalizes the deepest existing ancestor of `p` (so Windows 8.3 short paths like
+/// `RUNNER~1` and symlinks resolve consistently even when the target file does not exist yet),
+/// then lexically appends any remaining components.
+fn canonicalize_with_missing_tail(p: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(p) {
+        return canon;
+    }
+
+    let mut tail: Vec<Component<'_>> = Vec::new();
+    let mut cur = p;
+    loop {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            let mut out = canon;
+            for comp in tail.into_iter().rev() {
+                match comp {
+                    Component::Normal(seg) => out.push(seg),
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        out.pop();
+                    }
+                    Component::RootDir | Component::Prefix(_) => {}
+                }
+            }
+            return out;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent == cur {
+            break;
+        }
+        if let Some(last) = cur.components().next_back() {
+            tail.push(last);
+        }
+        cur = parent;
+    }
+    p.to_path_buf()
 }
 
 fn is_path_inside_dir(path: &Path, base: &Path) -> bool {
@@ -3168,5 +3207,42 @@ mod tests {
         let msg = failed_msg.expect("Expected Failed state for HTML response");
         assert!(msg.to_ascii_lowercase().contains("html"), "Unexpected error: {msg}");
         assert!(!tmp.path.join("tmp").join("job_9002.part").exists());
+    }
+
+    #[test]
+    fn is_path_inside_dir_handles_missing_tail_short_paths_and_escape() {
+        let tmp = TempDir::new("path_inside");
+        let long_dir = tmp.path.join("long_staging_directory_name").join(".staging-42");
+        fs::create_dir_all(&long_dir).unwrap();
+
+        assert!(is_path_inside_dir(&long_dir.join("sub").join("main.lua"), &long_dir));
+        assert!(!is_path_inside_dir(&long_dir.join("..").join("escape.lua"), &long_dir));
+        assert!(!is_path_inside_dir(&long_dir.join("sub").join("..").join("..").join("escape.lua"), &long_dir));
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // Ask Windows for the 8.3 short alias (if enabled on this volume, matching CI's RUNNER~1).
+            if let Ok(out) = std::process::Command::new("cmd")
+                .env("SM64MM_TEST_PATH", &long_dir)
+                .raw_arg("/C for %I in (\"%SM64MM_TEST_PATH%\") do @echo %~sI")
+                .output()
+            {
+                let short_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let short_dir = PathBuf::from(&short_str);
+                if !short_str.is_empty() && short_dir.exists() {
+                    assert!(
+                        is_path_inside_dir(&short_dir.join("sub").join("main.lua"), &long_dir),
+                        "Expected short path '{}' child to be inside '{}'",
+                        short_dir.display(),
+                        long_dir.display()
+                    );
+                    assert!(
+                        !is_path_inside_dir(&short_dir.join("..").join("escape.lua"), &long_dir),
+                        "Expected short path escape to be rejected"
+                    );
+                }
+            }
+        }
     }
 }

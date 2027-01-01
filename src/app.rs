@@ -366,6 +366,9 @@ impl ModManagerApp {
             }
         }
 
+        // Extract actual SM64CoopDX icon from the installed executable when available.
+        app.refresh_game_icon(&ctx);
+
         // Load any persisted custom profile cover images.
         let initial_images: Vec<String> = app
             .profiles
@@ -393,6 +396,15 @@ impl ModManagerApp {
     // -----------------------------------------------------------------------
     // Helper utilities
     // -----------------------------------------------------------------------
+
+    fn refresh_game_icon(&mut self, ctx: &Context) {
+        let icon = if self.game_status.is_valid {
+            game::extract_exe_icon_rgba(&self.game_status.exe_path)
+        } else {
+            None
+        };
+        self.textures.set_game_icon(ctx, icon);
+    }
 
     fn alloc_job_id(&mut self) -> u64 {
         let id = self.next_job_id;
@@ -3014,6 +3026,7 @@ impl ModManagerApp {
                 self.game_status.is_latest_version = Some(!versions_differ(Some(det), Some(up)));
             }
             self.refresh_local_mods_sync();
+            self.refresh_game_icon(ctx);
         }
         if chrome_changed {
             self.push_toast(

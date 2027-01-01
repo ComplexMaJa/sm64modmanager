@@ -685,7 +685,17 @@ pub fn render_top_bar(
     theme::stroke_inside(p, game_rect, pill_r, Stroke::new(1.0_f32, theme::TOP_PILL_BORDER));
 
     let emblem_rect = Rect::from_center_size(pos2(game_rect.left() + 20.0, cy), vec2(24.0, 24.0));
-    if let Some(emb) = textures.hero_emblem.as_ref() {
+    if let Some(icon) = textures.game_icon.as_ref() {
+        let [tw, th] = icon.size();
+        let (dw, dh) = if tw > 0 && th > 0 {
+            let s = (24.0 / tw as f32).min(24.0 / th as f32);
+            (tw as f32 * s, th as f32 * s)
+        } else {
+            (24.0, 24.0)
+        };
+        let fit_rect = Rect::from_center_size(emblem_rect.center(), vec2(dw, dh));
+        egui::Image::from_texture((icon.id(), fit_rect.size())).paint_at(ui, fit_rect);
+    } else if let Some(emb) = textures.hero_emblem.as_ref() {
         egui::Image::from_texture((emb.id(), emblem_rect.size()))
             .corner_radius(CornerRadius::same(12))
             .paint_at(ui, emblem_rect);
